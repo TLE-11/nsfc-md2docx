@@ -105,14 +105,14 @@ def numbered_eq_p(math_para_xml, num, bmk, ids, seq_field):
 
 
 
-EQREF_TOKEN = re.compile(r'⟦EQREF:([^|⟧]*)\|([^⟧]*)⟧')
+EQREF_TOKEN = re.compile(r'⟦EQREF(N?):([^|⟧]*)\|([^⟧]*)⟧')
 
 
 def fill_eqrefs(xml, stats):
     """正文里的 ⟦EQREF:书签|编号⟧ -> Word 的 REF 域，公式编号变动后按 F9 自动同步。"""
     def on_run(run):
         text_m = re.search(r'<w:t(?:\s[^>]*)?>(.*?)</w:t>', run, re.S)
-        if not text_m or '⟦EQREF:' not in text_m.group(1):
+        if not text_m or '⟦EQREF' not in text_m.group(1):
             return run
         text = text_m.group(1)
         rpr_m = re.search(r'<w:rPr>.*?</w:rPr>', run, re.S)
@@ -122,11 +122,13 @@ def fill_eqrefs(xml, stats):
             if t.start() > pos:
                 out.append('<w:r>%s<w:t xml:space="preserve">%s</w:t></w:r>'
                            % (rpr, text[pos:t.start()]))
-            bmk, num = t.group(1), t.group(2)
-            out.append('<w:r>%s<w:t>（</w:t></w:r>'
-                       '<w:fldSimple w:instr=" REF %s \\h ">'
-                       '<w:r>%s<w:t>%s</w:t></w:r></w:fldSimple>'
-                       '<w:r>%s<w:t>）</w:t></w:r>' % (rpr, bmk, rpr, num, rpr))
+            bare, bmk, num = t.groups()
+            if not bare:
+                out.append('<w:r>%s<w:t>（</w:t></w:r>' % rpr)
+            out.append('<w:fldSimple w:instr=" REF %s \\h ">'
+                       '<w:r>%s<w:t>%s</w:t></w:r></w:fldSimple>' % (bmk, rpr, num))
+            if not bare:
+                out.append('<w:r>%s<w:t>）</w:t></w:r>' % rpr)
             stats['ref_fields'] += 1
             pos = t.end()
         if pos < len(text):
@@ -134,7 +136,7 @@ def fill_eqrefs(xml, stats):
                        % (rpr, text[pos:]))
         return ''.join(out)
 
-    if '⟦EQREF:' not in xml:
+    if '⟦EQREF' not in xml:
         return xml
     return re.sub(r'<w:r>(?:(?!</w:r>).)*?</w:r>', lambda m: on_run(m.group(0)),
                   xml, flags=re.S)
@@ -411,12 +413,15 @@ def fill_math_tokens(xml, math_list, stats):
     return re.sub(r'<w:r>(?:(?!</w:r>).)*?</w:r>', on_run, xml, flags=re.S)
 
 
-def process(xml, stats, math_list=None, seq_field=True):
+def process(xml, stats, math_list=None, seq_field=True, number_captions=False):
     xml = normalize_xml(xml)
     xml = fix_align_markers(xml, stats)
     xml = fill_math_tokens(xml, math_list or [], stats)
     xml = fill_eqrefs(xml, stats)
     ids = BmkIds(xml)
+    if number_captions:
+        import captions
+        xml = captions.render(xml, ids)
     body_m = re.search(r'(<w:body>)(.*)(</w:body>)', xml, re.S)
     if body_m:
         head, body, tail = xml[:body_m.start(2)], body_m.group(2), xml[body_m.end(2):]
@@ -522,7 +527,8 @@ def process(xml, stats, math_list=None, seq_field=True):
 
         # --- 5: 图表题注 --------------------------------------------
         # SourceCode 段落排除：代码块里的「图 1：xxx」是字面文字，不是题注
-        if CAPTION_RE.match(txt) and len(txt) < 120 and 'SourceCode' not in x:
+        if (CAPTION_RE.match(txt) and 'SourceCode' not in x
+                and (len(txt) < 120 or ' SEQ Figure ' in x or ' SEQ Table ' in x)):
             out.append(set_style(x, 'Caption'))
             stats['caption'] += 1
             i += 1
@@ -572,6 +578,7 @@ def main():
     ap.add_argument('src')
     ap.add_argument('dst')
     ap.add_argument('--math-json', help='latex 模式下 pre.py 落盘的公式源码')
+    ap.add_argument('--number-captions', action='store_true')
     ap.add_argument('--number-style', choices=['plain', 'chapter'], default='plain')
     ap.add_argument('--font-profile', choices=sorted(FONT_PROFILES), default='windows')
     a = ap.parse_args()
@@ -595,7 +602,8 @@ def main():
         for name in ('word/document.xml', 'word/footnotes.xml', 'word/endnotes.xml'):
             if name in zin.namelist():
                 changed[name] = process(zin.read(name).decode('utf-8'), stats, math_list,
-                                        seq_field=(a.number_style == 'plain'))
+                                        seq_field=(a.number_style == 'plain'),
+                                        number_captions=a.number_captions)
         used = {sid for xml in changed.values()
                 for sid in re.findall(r'<w:[pr]Style w:val="([^"]+)"', xml)}
         try:
@@ -632,7 +640,7 @@ def main():
     else:
         print('[post] aligned 对齐符 & 修正 %d 处（改为 OMML m:aln 对齐点）' % stats['align_fixed'])
     print('[post] 公式右编号 %d 个（孤立标记 %d）' % (stats['eqnum'], stats['eqnum_orphan']))
-    print('[post] 正文 REF 交叉引用域 %d 个（Word 里按 F9 联动更新）' % stats['ref_fields'])
+    print('[post] 公式 REF 引用域 %d 个（Word 里按 F9 联动更新）' % stats['ref_fields'])
     print('[post] 未编号块公式套样式 %d 个' % stats['eq_plain'])
     print('[post] 图表题注 %d 条' % stats['caption'])
     print('[post] 缺图占位 %d 处，图占位 %d 处' % (stats['missing_img'], stats['figph']))

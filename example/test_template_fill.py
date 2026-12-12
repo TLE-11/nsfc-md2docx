@@ -1,0 +1,133 @@
+"""真实模板填充。直接核对成品正文顺序、编号和外部关系。"""
+from base64 import b64decode
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+R = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
+
+
+class TemplateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory(prefix='nsfc-template-')
+        cls.addClassCleanup(temp.cleanup)
+        cls.work = Path(temp.name)
+        for source in ROOT.glob('*.py'):
+            shutil.copy2(source, cls.work)
+        cls.template = cls.work / '申请书.docx'
+        cls.out = cls.work / 'output.docx'
+        (cls.work / 'body.md').write_text(
+            '# 研究方法\n\n见式（9）和[数据](https://example.org/data)。\n\n'
+            '$$x=1 \\tag{9}$$\n\n1. 正文列表\n\n![](data.png)', encoding='utf-8')
+        cls.cover = (ROOT / 'example/fixtures/assets/plot.png').read_bytes()
+        cls.data = b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/'
+                             'x8AAwMCAO+aBwAAAABJRU5ErkJggg==')
+        (cls.work / 'cover.png').write_bytes(cls.cover)
+        (cls.work / 'data.png').write_bytes(cls.data)
+
+    def convert(self, template, mode='omml', remove_compact=False, inherit_list=False):
+        subprocess.run(['pandoc', '-f', 'markdown', '-o', self.template.name],
+                       cwd=self.work, check=True, input=template, encoding='utf-8')
+        if remove_compact or inherit_list:
+            with ZipFile(self.template) as z:
+                parts = {n: z.read(n) for n in z.namelist()}
+            if inherit_list:
+                # 将模板列表的直接编号移到段落样式，模拟 Word 保存的自定义样式。
+                xml = parts['word/document.xml']
+                numbering = re.search(rb'<w:numPr>.*?</w:numPr>', xml, re.S)[0]
+                parts['word/document.xml'] = re.sub(
+                    rb'<w:pPr>(?:(?!</w:pPr>).)*?<w:numPr>.*?</w:numPr>.*?</w:pPr>',
+                    b'<w:pPr><w:pStyle w:val="FixedList"/></w:pPr>', xml, flags=re.S)
+                style = (b'<w:style w:type="paragraph" w:styleId="FixedList"><w:name w:val="Fixed List"/>'
+                         b'<w:pPr>' + numbering + b'</w:pPr></w:style>')
+                parts['word/styles.xml'] = parts['word/styles.xml'].replace(
+                    b'</w:styles>', style + b'</w:styles>')
+            with ZipFile(self.template, 'w') as out:
+                for n, data in parts.items():
+                    if remove_compact and n == 'word/styles.xml':
+                        data = re.sub(rb'<w:style [^>]*w:styleId="Compact".*?</w:style>', b'', data, flags=re.S)
+                    out.writestr(n, data)
+        original = self.template.read_bytes()
+        result = subprocess.run([sys.executable, 'md2docx.py', 'body.md', '--template', self.template.name,
+                                 '--math-mode', mode, '-o', self.out.name],
+                                cwd=self.work, capture_output=True, text=True)
+        self.assertEqual(self.template.read_bytes(), original)
+        return result
+
+    def test_split_marker_and_relationships(self):
+        # 加粗强制 Pandoc 将标记拆成三个 run。
+        template = ('# 申请书\n\n[说明](https://example.org/cover)\n\n![](cover.png)\n\n'
+                    '| 单位 | 申请人 |\n|---|---|\n| 学院 | 李明 |\n\n'
+                    '1. 模板列表\n\n{{**正文**}}\n\n签字栏')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                r = self.convert(template, mode)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                with ZipFile(self.out) as z:
+                    doc = ET.fromstring(z.read('word/document.xml'))
+                    text = ''.join(doc.itertext()).replace('$$', '')
+                    self.assertNotIn('{{', text)
+                    self.assertEqual(''.join(text.split()),
+                                     '申请书说明单位申请人学院李明模板列表研究方法见式（1）和数据。x=1（1）正文列表签字栏')
+                    self.assertEqual(len(list(doc.iter(W + 'tbl'))), 1)
+                    self.assertTrue(any(' REF eq_1 ' in n.get(W + 'instr', '') for n in doc.iter(W + 'fldSimple')))
+                    rels = {n.get('Id'): n.get('Target') for n in ET.fromstring(z.read('word/_rels/document.xml.rels'))}
+                    links = [rels[n.get(R + 'id')] for n in doc.iter(W + 'hyperlink')]
+                    self.assertEqual(links, ['https://example.org/cover', 'https://example.org/data'])
+                    images = [z.read('word/' + rels[n.get(R + 'embed')]) for n in doc.findall('.//{*}blip')]
+                    self.assertEqual(images, [self.cover, self.data])
+                    ids = {n.get(W + 'val') for n in doc.iter(W + 'numId')}
+                    self.assertEqual(len(ids), 2)
+                    nums = ET.fromstring(z.read('word/numbering.xml'))
+                    self.assertTrue(ids <= {n.get(W + 'numId') for n in nums.iter(W + 'num')})
+
+    def test_template_list_inherited_from_style_restarts_in_body(self):
+        r = self.convert('1. 固定列表甲\n2. 固定列表乙\n\n{{正文}}', inherit_list=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with ZipFile(self.out) as z:
+            doc = ET.fromstring(z.read('word/document.xml'))
+            styles = ET.fromstring(z.read('word/styles.xml'))
+            nums = ET.fromstring(z.read('word/numbering.xml'))
+        self.assertEqual(sum(n.get(W + 'val') == 'FixedList' for n in doc.iter(W + 'pStyle')), 2)
+        fixed = next(s for s in styles.iter(W + 'style') if s.get(W + 'styleId') == 'FixedList')
+        inherited = next(fixed.iter(W + 'numId')).get(W + 'val')
+        direct = next(doc.iter(W + 'numId')).get(W + 'val')
+        self.assertNotEqual(inherited, direct)
+        self.assertTrue({inherited, direct} <= {n.get(W + 'numId') for n in nums.iter(W + 'num')})
+
+    def test_template_without_pandoc_list_style(self):
+        r = self.convert('{{正文}}', remove_compact=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with ZipFile(self.out) as z:
+            doc = ET.fromstring(z.read('word/document.xml'))
+            styles = ET.fromstring(z.read('word/styles.xml'))
+        ids = {n.get(W + 'styleId') for n in styles.iter(W + 'style')}
+        items = [p for p in doc.iter(W + 'pPr') if p.find(W + 'numPr') is not None]
+        self.assertEqual(len(items), 1)
+        self.assertTrue(all(s.get(W + 'val') in ids for s in items[0].iter(W + 'pStyle')))
+
+    def test_invalid_template_never_replaces_previous_document(self):
+        for template, reason in [('无标记', '{{正文}}'), ('封面{{正文}}', '{{正文}}'),
+                                 ('{{正文}}\n\n{{正文}}', '{{正文}}'),
+                                 ('{{正文}} $x$', '{{正文}}'),
+                                 ('# 研究方法\n\n{{正文}}', '书签重名')]:
+            with self.subTest(template=template):
+                self.out.write_bytes(b'previous')
+                r = self.convert(template)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(reason, r.stdout + r.stderr)
+                self.assertEqual(self.out.read_bytes(), b'previous')
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

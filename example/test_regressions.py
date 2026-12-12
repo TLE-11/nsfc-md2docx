@@ -41,7 +41,7 @@ class ConversionTests(unittest.TestCase):
         cls.temp.cleanup()
 
     def convert(self, name, mode='omml', text=None, success=True, number='all', reference=None,
-                number_style='plain'):
+                number_style='plain', options=()):
         src = FIXTURES / (name + '.md')
         if text is not None:
             src = self.work / (name + '.md')
@@ -52,6 +52,7 @@ class ConversionTests(unittest.TestCase):
                    '--number-style', number_style]
         if reference:
             command += ['--reference', str(reference)]
+        command.extend(options)
         result = subprocess.run(command,
             capture_output=True, text=True)
         log = result.stdout + result.stderr
@@ -212,6 +213,80 @@ class ConversionTests(unittest.TestCase):
                 rels = ET.fromstring(parts['word/_rels/document.xml.rels'])
                 self.assertTrue(any(e.get('Target') == 'https://example.com/式（7）' for e in rels))
                 self.assertEqual(''.join(tree.itertext()).count('式（7）'), 2)
+
+    def test_equation_labels_with_numeric_tags_and_forward_references(self):
+        text = (r'# 第三章 方法' '\n\n'
+                r'由式\eqref{eq:能量_i}和式（7）得出结果，编号为\ref{eq:能量_i}。见式\eqref{eq:b}。'
+                '\n\n' r'$$z=0$$' '\n\n'
+                r'\begin{equation}E=mc^2 \label{eq:能量_i} \tag{7}\end{equation}' '\n\n'
+                r'\[b=1 \label{eq:b}\]' '\n\n' r'代码 `\ref{ignored}`，正文[^1]。' '\n\n'
+                r'[^1]: 参考式\eqref{eq:b}。')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                tree, parts, _ = self.convert('labels', mode, text=text, number='tag',
+                                              number_style='chapter', options=['--strict'])
+                visible = ''.join(tree.itertext())
+                self.assertIn('由式（3-1）和式（3-1）得出结果，编号为3-1。见式（3-2）。', visible)
+                self.assertIn(r'代码 \ref{ignored}', visible)
+                self.assertNotIn(r'\label', visible)
+                refs = [n.get(W + 'instr').split()[1] for n in tree.iter(W + 'fldSimple')]
+                self.assertEqual(refs, ['eq_1', 'eq_1', 'eq_1', 'eq_2'])
+                note = ET.fromstring(parts['word/footnotes.xml'])
+                self.assertIn('参考式（3-2）。', ''.join(note.itertext()))
+                self.assertIn(' REF eq_2 ', note.find('.//w:fldSimple', NS).get(W + 'instr'))
+
+    def test_strict_and_draft_outputs(self):
+        text = (r'见式（99）、\eqref{eq:missing} 和 \ref{dup}。' '\n\n'
+                r'$$x=1\label{dup}$$' '\n\n' r'$$x=2\label{dup}$$'
+                '\n\n![[missing.png]]\n\n【图占位2：方法】')
+        tree, _, log = self.convert('draft', text=text)
+        self.assertIn(r'见式（99）、\eqref{eq:missing} 和 \ref{dup}。', ''.join(tree.itertext()))
+        self.assertIn('交稿前仍需处理', log)
+        out = self.work / 'draft-omml-all.docx'
+        pdf = out.with_suffix('.pdf')
+        pdf.write_bytes(b'old preview')
+        previous = out.read_bytes()
+        _, _, log = self.convert('draft', text=text, success=False, options=['--strict', '--pdf'])
+        for issue in ('缺图 1 处', '图占位 1 处', '未解析的公式引用 2 处', '重复公式标签 1 处'):
+            self.assertIn(issue, log)
+        self.assertEqual(out.read_bytes(), previous)
+        self.assertEqual(pdf.read_bytes(), b'old preview')
+        self.convert('draft', text=r'字面量 `式（99） ![[图.png]] 【图占位】 \ref{a}`。',
+                     options=['--strict'])
+
+    def test_unnumbered_label_preserves_literal_reference(self):
+        text = r'式\eqref{energy}。' '\n\n' r'$$x=1 \label{energy}$$'
+        tree, _, _ = self.convert('labels_none', text=text, number='none')
+        self.assertIn(r'式\eqref{energy}', ''.join(tree.itertext()))
+        self.assertFalse(list(tree.iter(W + 'fldSimple')))
+
+    def test_obsidian_image_dimensions(self):
+        text = ('![[assets/plot.png|80]]\n\n![[assets/plot.png|240]]\n\n'
+                '![[assets/plot.png|120x90]]\n\n![[assets/plot.png|别名]]')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                doc, _, _ = self.convert('wiki_size', mode, text=text, options=['--strict'])
+                extents = [(int(t.get('cx')), int(t.get('cy'))) for t in doc.findall('.//{*}extent')]
+                # 96 dpi 下每像素 9525 EMU，原图宽高比为 2:1。
+                self.assertEqual(extents[:3], [(80*9525, 40*9525), (240*9525, 120*9525),
+                                                (120*9525, 90*9525)])
+                self.assertEqual(len(extents), 4)
+
+    def test_new_input_files_cannot_be_overwritten(self):
+        src = self.work / 'collision.md'
+        src.write_text('正文', encoding='utf-8')
+        for option in ('--bibliography', '--csl', '--template'):
+            with self.subTest(option=option):
+                original = self.work / (option[2:] + '.docx')
+                original.write_bytes(b'keep this file')
+                cmd = [sys.executable, str(self.repo / 'md2docx.py'), str(src), option, str(original),
+                       '-o', str(original)]
+                if option == '--csl':
+                    cmd += ['--bibliography', str(src)]
+                result = subprocess.run(cmd, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('路径冲突', result.stderr)
+                self.assertEqual(original.read_bytes(), b'keep this file')
 
     def test_output_cannot_replace_source_or_reference(self):
         src = self.work / '申请书.md'
