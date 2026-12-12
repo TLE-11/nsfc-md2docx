@@ -465,16 +465,21 @@ def chapter_number(match):
     return str(10 * digits.index(tens or '一') + digits.index(ones or '零'))
 
 
+def _optional_bold(pattern):
+    """公式编号可仅加粗数字，也可连括号一起加粗。标记须成对。"""
+    return rf'(?:{pattern}|\*\*{pattern}\*\*|__{pattern}__)'
+
+
 # 允许段内软换行，但不能跨空行把下一段的「（1）」接到上一段。
 REF_SPACE = r'[^\S\n]*(?:\n[^\S\n]*)?'
 REF_ID = r'\d+(?:-\d+)?'
-REF_NUMBER = r'[（(]' + REF_SPACE + '(' + REF_ID + r'|\*\*' + REF_ID + r'\*\*)' + REF_SPACE + r'[)）]'
-REF_ITEM = r'(?:' + REF_NUMBER + r'|\*\*' + REF_NUMBER + r'\*\*)'
+REF_NUMBER = r'[（(]' + REF_SPACE + _optional_bold(REF_ID) + REF_SPACE + r'[)）]'
+REF_ITEM = _optional_bold(REF_NUMBER)
 LINK_DEFINITION = re.compile(r'^ {0,3}\[(?!\^)([^\]\n]+)\]:[ \t]*\S+', re.M)
 REF_LITERAL = (
-    # 跳过数学、内部标记、链接和图片。脚注定义「[^1]: ...」仍属于正文。
+    # 跳过数学、内部标记、显式书签、链接和图片。脚注定义「[^1]: ...」仍属于正文。
     r'(?P<literal>(?s:' + MATH.pattern + ')'
-    + r'|⟦[^⟧]*⟧|\]\((?:[^()\n]|\([^()\n]*\))*\)|<https?://[^>\n]+>'
+    + r'|⟦[^⟧]*⟧|\{#[^{}\n]+\}|\]\((?:[^()\n]|\([^()\n]*\))*\)|<https?://[^>\n]+>'
       r'|!?\[[^\]\n]*\]\[[^\]\n]*\]|!?\[[^\]\n]*(?=\]\()'
     + '|' + LINK_DEFINITION.pattern + r'|\[(?P<shortcut>[^\[\]\n]+)\])')
 REF_RE = re.compile(
@@ -482,7 +487,8 @@ REF_RE = re.compile(
     + r'|(?<!\\)\\(?P<command>eqref|ref)[ \t]*\{(?P<key>[^{}\n]+)\}'
     # 保留「式」「公式」「等式」等引用，排除「方式」「模式」「形式」等普通用词。
     + r'|(?<![方模形样格范款仪])式' + REF_SPACE + REF_ITEM
-    + r'(?:' + REF_SPACE + r'[—–－\-至~～、，,和及与或]' + REF_SPACE + REF_ITEM + r')*',
+    # 第一项也可能连同「式」一起加粗，如 **式（7）**、**（8）**。
+    + r'(?:(?:\*\*|__)?' + REF_SPACE + r'[—–－\-至~～、，,和及与或]' + REF_SPACE + REF_ITEM + r')*',
     re.M)
 
 
@@ -574,17 +580,17 @@ def assign_numbers(text, stats, equations, number='all', style='plain'):
             return m.group()
 
         def replace_number(part):
-            old = part.group(1).strip('*')
+            old = re.search(REF_ID, part[0])[0]
             if old in tag2num:
                 if tag2num[old] is None:
                     return part.group(0)
                 num, bmk = tag2num[old]
                 stats['ref_remapped'] += 1
                 ref = '⟦EQREF:%s\\|%s⟧' % (bmk, num)
-                return ref if old == part.group(1) else '**' + ref + '**'
+                return '**' + ref + '**' if '**' in part[0] or '__' in part[0] else ref
             stats['ref_unresolved'].append('式' + part.group(0))
             return part.group(0)
-        return re.sub(REF_NUMBER, replace_number, m.group(0))
+        return re.sub(REF_ITEM, replace_number, m.group(0))
 
     # 代码区里的"式（n）"是字面文字，不能改成 REF 域
     return map_references(text, REF_RE, on_ref)

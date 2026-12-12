@@ -2,7 +2,7 @@
 """可选的实际排版回归：需要 LibreOffice 和 pdfplumber，不影响转换器标准库依赖。
 
 python3 example/test_layout.py --output-dir /tmp/nsfc-layout
-输出保留 DOCX/PDF，便于人工查看；断言基于实际 PDF 字符坐标而非宽度估计器。
+输出保留 DOCX/PDF，便于人工查看；断言基于实际 PDF 字符坐标和图片像素。
 """
 import argparse
 import json
@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from xml.dom import minidom
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,6 +55,39 @@ def check_page(pdf, expected_terms, left, right, numbered):
         return {'pages': len(document.pages), 'terms': len(terms), 'lines': len(lines),
                 'rightmost_pt': round(max(c['x1'] for c in chars), 2),
                 'right_boundary_pt': round(page.width - right, 2)}
+
+
+def check_images(pdf, expected_widths, table=False):
+    """PDF 对象仍记录被裁掉的宽度，需从实际渲染的纯蓝色图片中间行测可见宽度。"""
+    import pdfplumber
+    with zipfile.ZipFile(pdf.with_suffix('.docx')) as archive:
+        doc = minidom.parseString(archive.read('word/document.xml'))
+        for drawing in doc.getElementsByTagName('wp:inline'):
+            frame = drawing.getElementsByTagName('wp:extent')[0]
+            shape = drawing.getElementsByTagName('a:xfrm')[0].getElementsByTagName('a:ext')[0]
+            assert all(frame.getAttribute(k) == shape.getAttribute(k) for k in ('cx', 'cy')), '图片与外框尺寸不一致'
+    with pdfplumber.open(pdf) as document:
+        assert len(document.pages) == 1, '图片意外分页'
+        page = document.pages[0]
+        check_bounds(page)
+        images = sorted(page.images, key=lambda img: img['top'])
+        assert len(images) == len(expected_widths), '图片丢失或重复'
+        raster = page.to_image(resolution=144).original.convert('RGB')
+        right = page.width / 2 if table else page.width - 1797 / 20
+        widths = []
+        for img, expected in zip(images, expected_widths):
+            assert img['x0'] >= 1797 / 20 - 1 and img['x1'] <= right + 1, '图片越过版心或单元格边界'
+            assert abs(img['width'] - expected) < 1, '图片宽度不符合预期'
+            assert abs(img['width'] - 2 * img['height']) < 1, '图片比例被改变'
+            row = int(img['top'] + img['bottom'])  # 144 dpi，每 pt 对应 2 px。
+            pixels = (raster.getpixel((x, row)) for x in range(raster.width))
+            visible = sum(b - r > 50 for r, _, b in pixels) / 2
+            assert abs(visible - img['width']) < 1, '图片被裁切: %.1f / %.1f pt' % (visible, img['width'])
+            widths.append(visible)
+        if not table:
+            assert 'Tail 123.' in page.extract_text(), '图文混排时尾文丢失'
+            assert any(link.get('uri') == 'https://example.com/source' for link in page.hyperlinks), '图文混排时链接丢失'
+        return {'visible_widths_pt': widths}
 
 
 def main():
@@ -106,6 +140,18 @@ def main():
                  '--reference', str(ref), '--number', numbering, '--math-mode', mode, '--pdf'])
             assert pdf.is_file(), 'LibreOffice 没有生成 PDF'
             return pdf
+
+        shutil.copy2(ROOT / 'example/fixtures/assets/plot.png', out / 'plot.png')
+        pdf = convert_render('image_table', '| Alpha | Beta |\n|---|---|\n'
+                             '| ![](plot.png) | Text |\n| ![](plot.png){width=350px} | Large |\n'
+                             '| ![](plot.png){width=180px} | Small |\n')
+        # 默认列宽 198 pt，左右内边距各 5.4 pt。180 px 的小图应保留原宽。
+        results['image_table'] = check_images(pdf, [187.2, 187.2, 135], table=True)
+        pdf = convert_render('image_body', 'Figure results.\n\n![](plot.png){width=800px}\n\n'
+                             '[Source](https://example.com/source) ![](plot.png){width=80px} Tail 123.\n')
+        results['image_body'] = check_images(pdf, [415, 60])
+        for name in ('image_table', 'image_body'):
+            print('PASS', name, results[name], flush=True)
 
         for name, content, ref, numbering, terms in cases:
             pdf = convert_render(name, content, ref, numbering)

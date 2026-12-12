@@ -12,7 +12,7 @@ M = '{http://schemas.openxmlformats.org/officeDocument/2006/math}'
 
 def markdown_model(text, bibliography=None, csl=None, number='all', number_captions=False):
     model = {'block': 0, 'inline': 0, 'tag': 0, 'images': 0,
-             'wiki_images': 0, 'ampersands': 0, 'links': 0, 'notes': 0, 'angles': []}
+             'wiki_images': 0, 'ampersands': 0, 'links': 0, 'notes': 0, 'angles': [], 'scripts': []}
     labels = Counter()
 
     def display(body):
@@ -37,13 +37,17 @@ def markdown_model(text, bibliography=None, csl=None, number='all', number_capti
         return 'WIKIIMAGE'
     text = pre.map_noncode(text, lambda s: re.sub(r'!\[\[[^\]]*\]\]', skip_wiki_image, s))
 
-    def visit(node):
+    def visit(node, script=None):
         if isinstance(node, list):
-            return ''.join(visit(v) for v in node)
+            return ''.join(visit(v, script) for v in node)
         if not isinstance(node, dict):
             return ''
         kind, content = node.get('t'), node.get('c')
+        if kind in ('Superscript', 'Subscript'):
+            return visit(content, kind.lower())
         if kind == 'Str':
+            if script:
+                model['scripts'].extend((script, c) for c in content if not c.isspace())
             # 保留可见的尖括号文本，中文逐字比对无法发现其中的字母或数字丢失。
             model['angles'].extend(re.findall(r'<[^<>]+>', content))
             return content
@@ -60,16 +64,17 @@ def markdown_model(text, bibliography=None, csl=None, number='all', number_capti
             return ''  # alt 属性不是正文；独立图片的题注位于 Figure/Caption 中。
         if kind == 'Link':
             model['links'] += 1
-            return visit(content[1])
+            return visit(content[1], script)
         if kind == 'Note':
             model['notes'] += 1
-        return visit(content)
+            return visit(content)
+        return visit(content, script)
 
     model['text'] = visit(parse_markdown(text, bibliography, csl, quiet=True)['blocks'])
     return model
 
 
-def docx_text(parts):
+def docx_text(parts, scripts=None):
     """按正文阅读顺序展开脚注，忽略代码和公式；只读取可见的 w:t。"""
     notes = {}
     for filename, tag in (('word/footnotes.xml', 'footnote'),
@@ -78,7 +83,7 @@ def docx_text(parts):
             for note in ET.fromstring(parts[filename]):
                 notes[(tag, note.get(W + 'id'))] = note
 
-    def visit(node, active=frozenset()):
+    def visit(node, active=frozenset(), script=None):
         if node.tag == M + 'oMath':
             return ''
         if node.tag == W + 'p':
@@ -89,12 +94,17 @@ def docx_text(parts):
             style = node.find(W + 'rPr/' + W + 'rStyle')
             if style is not None and style.get(W + 'val') in ('VerbatimChar', 'MathSource'):
                 return ''
+            align = node.find(W + 'rPr/' + W + 'vertAlign')
+            if align is not None:
+                script = align.get(W + 'val')
         for tag in ('footnote', 'endnote'):
             if node.tag == W + tag + 'Reference':
                 key = (tag, node.get(W + 'id'))
                 return visit(notes[key], active | {key}) if key in notes and key not in active else ''
         if node.tag == W + 't':
+            if scripts is not None and script in ('superscript', 'subscript'):
+                scripts.extend((script, c) for c in node.text or '' if not c.isspace())
             return node.text or ''
-        return ''.join(visit(child, active) for child in node)
+        return ''.join(visit(child, active, script) for child in node)
 
     return visit(ET.fromstring(parts['word/document.xml']))

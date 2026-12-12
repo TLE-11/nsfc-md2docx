@@ -75,7 +75,123 @@ def which_soffice():
     return None
 
 
-def parse_markdown(text, bibliography=None, csl=None, strict=False, quiet=False):
+SCRIPT_TAG = re.compile(r'<(/?)(sup|sub)(?=[\s/>])', re.I)
+
+
+def _html_scripts(node, inside=None):
+    """在 Pandoc 同一组行内元素中配对 HTML 上下标，不扫描代码或链接地址。"""
+    if isinstance(node, dict):
+        kind = node.get('t')
+        if inside == 'html' and kind in ('Superscript', 'Subscript', 'Math'):
+            sys.exit('[pipe] 正文上下标中含嵌套上下标或公式，请改用一个完整的行内公式')
+        if kind in ('Superscript', 'Subscript'):
+            inside = 'native'
+        for value in node.values():
+            _html_scripts(value, inside)
+    elif isinstance(node, list):
+        output, opened = [], None
+        for item in node:
+            tag = None
+            if isinstance(item, dict) and item.get('t') == 'RawInline':
+                fmt, value = item['c']
+                if fmt == 'html':
+                    tag = SCRIPT_TAG.match(value)
+            if not tag:
+                _html_scripts(item, 'html' if opened else inside)
+                (output[-1]['c'] if opened else output).append(item)
+                continue
+            closing, name = tag[1], tag[2].lower()
+            if closing:
+                if name != opened:
+                    sys.exit('[pipe] 上下标标签不匹配：' + value)
+                opened = None
+            else:
+                if inside or opened or value.rstrip().endswith('/>'):
+                    sys.exit('[pipe] 不支持嵌套或自闭合的上下标：' + value)
+                opened = name
+                output.append({'t': 'Superscript' if name == 'sup' else 'Subscript', 'c': []})
+        if opened:
+            sys.exit('[pipe] 上下标 <%s> 需要在同一段落、同一格式范围内闭合' % opened)
+        node[:] = output
+
+
+def _pandoc_json(pandoc, text, hook=None):
+    result = subprocess.run([pandoc, '--from', PANDOC_FROM, '--to', 'json'],
+                            input=text.encode('utf-8'), stdout=subprocess.PIPE)
+    if result.returncode:
+        sys.exit('[pipe] pandoc 解析 Markdown 失败（退出码 %d）' % result.returncode)
+    return json.loads(result.stdout, object_hook=hook)
+
+
+def _nodes(node, kind):
+    if isinstance(node, list):
+        for item in node:
+            yield from _nodes(item, kind)
+    elif isinstance(node, dict):
+        if node.get('t') == kind:
+            yield node['c']
+        yield from _nodes(node.get('c'), kind)
+
+
+def _original_headings(pandoc, raw, text):
+    """让 Pandoc 用原稿解析 [说明][标题]、[标题][]，保留格式、空白和重名规则。"""
+    import pre
+
+    def normalize(label):
+        return ' '.join(label.casefold().split())
+
+    # 仅在读取原稿的副本末尾查询目标。显式定义继续由原文提供，查询文字不写入成品。
+    keys = {}
+    if '][' in text:
+        prose = '\n'.join(chunk for code, chunk in pre.split_code(text) if not code)
+        for label, key in re.findall(r'\[([^\[\]\n]+)\]\[([^\[\]\n]*)\]', prose):
+            keys[normalize(key or label)] = key or label
+        for match in pre.LINK_DEFINITION.finditer(prose):
+            keys.pop(normalize(match[1]), None)
+    queries = {'md2docx%d' % i: key for i, key in enumerate(keys.values())}
+    if queries:
+        raw += '\n\n' + ' '.join('[%s][%s]' % pair for pair in queries.items())
+    blocks = _pandoc_json(pandoc, raw)['blocks']
+    headers = list(_nodes(blocks, 'Header'))
+    definitions = []
+    if queries and blocks:
+        targets = {'#' + h[1][0] for h in headers}
+        for _, label, target in _nodes(blocks[-1], 'Link'):
+            if len(label) == 1 and label[0]['t'] == 'Str' and target[0] in targets:
+                key = queries.get(label[0]['c'])
+                if key:
+                    definitions.append('[%s]: %s' % (key, target[0]))
+    return headers, definitions
+
+
+def _restore_heading_ids(pandoc, document, source, text, hook):
+    """只还原标题标识。显示文字仍用新编号，重复标题的后缀由 Pandoc 分配。"""
+    headers = list(_nodes(document['blocks'], 'Header'))
+    if not any('⟦' in s for header in headers for s in _nodes(header[2], 'Str')):
+        return document
+    raw = Path(source).read_text(encoding='utf-8-sig')
+    originals, definitions = _original_headings(pandoc, raw, text)
+    if definitions:
+        document = _pandoc_json(pandoc, text + '\n\n' + '\n'.join(definitions), hook)
+        headers = list(_nodes(document['blocks'], 'Header'))
+    if len(headers) != len(originals):
+        # 分段规整改变了标题结构，不能按位置猜测。校验阶段会报告失效的链接。
+        return document
+    renamed = {}
+    for header, original in zip(headers, originals):
+        old, new = header[1][0], original[1][0]
+        if old != new:
+            renamed['#' + old] = '#' + new
+            header[1][0] = new
+    # [标题文字] 这样的隐式引用由 Pandoc 按预处理后的标题生成，需同步还原。
+    for link in _nodes(document['blocks'], 'Link'):
+        target = link[2]
+        if target[0] in renamed and any('⟦' in s for s in _nodes(link[1], 'Str')):
+            target[0] = renamed[target[0]]
+    return document
+
+
+def parse_markdown(text, bibliography=None, csl=None, strict=False, quiet=False, source=None):
     """让 Pandoc 先展开数学宏，再保留 DOCX 写出时会被丢弃的正文。"""
     def keep_text(node):
         if strict and not bibliography and node.get('t') == 'Cite':
@@ -103,11 +219,11 @@ def parse_markdown(text, bibliography=None, csl=None, strict=False, quiet=False)
         return literal if node['t'] == 'RawInline' else {'t': 'Para', 'c': [literal]}
 
     pandoc = which_pandoc()
-    result = subprocess.run([pandoc, '--from', PANDOC_FROM, '--to', 'json'],
-                            input=text.encode('utf-8'), stdout=subprocess.PIPE)
-    if result.returncode:
-        sys.exit('[pipe] pandoc 解析 Markdown 失败（退出码 %d）' % result.returncode)
-    document = json.loads(result.stdout, object_hook=keep_text)
+    document = _pandoc_json(pandoc, text, keep_text)
+    if source and '⟦' in text:
+        document = _restore_heading_ids(pandoc, document, source, text, keep_text)
+    if SCRIPT_TAG.search(text):
+        _html_scripts(document['blocks'])
     if bibliography:
         from bibliography import apply_bibliography
         try:
@@ -254,7 +370,7 @@ def main():
         print('[pipe] 2/4 pandoc 转换')
         rp = [os.path.dirname(os.path.abspath(a.src))] + list(a.assets)
         document = parse_markdown(Path(pre_md).read_text(encoding='utf-8'),
-                                  a.bibliography, a.csl, a.strict)
+                                  a.bibliography, a.csl, a.strict, source=a.src)
         if a.math_mode == 'latex' and a.bibliography:
             from bibliography import capture_bibliography_math
             try:
@@ -278,6 +394,8 @@ def main():
                   '--prepared-md', pre_md, '--pre-report', report] + captions
         if a.strict:
             verify.append('--strict')
+        if a.template:
+            verify += ['--template', a.template]
         if a.bibliography:
             verify += ['--bibliography', a.bibliography]
         if a.csl:

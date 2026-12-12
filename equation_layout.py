@@ -1,4 +1,4 @@
-"""给原生显示公式分配实际版心宽度，在最外层运算符前生成 OMML 多行结构。
+"""按段落或单元格的可用宽度缩小超宽图片，给原生显示公式生成 OMML 多行结构。
 
 宽度是保守估计（pt），不是字体排版引擎。复杂不可拆分项超宽时明确失败，
 不缩小字号、栅格化或截断数学内容。m:eqArr 结构见 Microsoft Open XML 文档：
@@ -222,7 +222,7 @@ def paragraph_dimensions(doc, fallback, measure):
     return widths
 
 
-def container_width(node, page):
+def container_width(node, page, inherited=None):
     """表格用单元格/网格宽度，普通段落用所在节的版心宽度。"""
     parent = node.parentNode
     while parent is not None and parent.nodeType != parent.DOCUMENT_NODE:
@@ -231,7 +231,7 @@ def container_width(node, page):
             table = tc.parentNode
             while table.tagName != 'w:tbl':
                 table = table.parentNode
-            outer = container_width(table, page)
+            outer = container_width(table, page, inherited)
             table_props = child(table, 'w:tblPr')
             outer -= max(0, number(child(table_props, 'w:tblInd'), 'w:w')) / 20
             preferred = child(table_props, 'w:tblW')
@@ -262,15 +262,80 @@ def container_width(node, page):
                 width = outer / max(1, len(children(tc.parentNode, 'w:tc')))
             if grid_width is not None:
                 width = min(width, grid_width)
-            # 默认单元格左右内边距各 108 twips，显式配置时使用配置值。
-            margins = child(child(tc, 'w:tcPr'), 'w:tcMar')
-            if margins is None:
-                margins = child(child(table, 'w:tblPr'), 'w:tblCellMar')
-            padding = sum(number(child(margins, 'w:' + side), 'w:w', 108)
-                          for side in ('left', 'right')) / 20
+            # 每一侧独立继承，单元格可能只覆盖表格或表格样式中的一侧。
+            margins = [child(child(tc, 'w:tcPr'), 'w:tcMar'), child(table_props, 'w:tblCellMar')]
+            style = child(table_props, 'w:tblStyle')
+            if inherited and style:
+                margins.append(inherited(style.getAttribute('w:val'), 'w:tblPr', 'w:tblCellMar'))
+            padding = 0
+            for logical, physical in [('w:start', 'w:left'), ('w:end', 'w:right')]:
+                for margin in margins:
+                    side = child(margin, logical) or child(margin, physical)
+                    if side is not None:
+                        break
+                padding += number(side, 'w:w', 108) / 20
             return min(width, outer) - padding
         parent = parent.parentNode
     return page
+
+
+def fit_images(p, inlines, page, style_id, inherited):
+    """按段落缩进与图片间距计算可用宽度，保留原有文字、链接和图片关系。"""
+    ppr = child(p, 'w:pPr')
+    direct = child(ppr, 'w:ind')
+    base = inherited(style_id, 'w:pPr', 'w:ind')
+    em = number(inherited(style_id, 'w:rPr', 'w:sz'), 'w:val', 24) / 2
+
+    def indent(*names):
+        for props in (direct, base):
+            if props is None:
+                continue
+            for name in names:
+                if props.hasAttribute(name + 'Chars'):
+                    return number(props, name + 'Chars') * em / 100
+                if props.hasAttribute(name):
+                    return number(props, name) / 20
+        return 0
+
+    available = container_width(p, page, inherited) - indent('w:start', 'w:left') - indent('w:end', 'w:right')
+    first = max(0, indent('w:firstLine'))
+    # 独立图片沿用正文或紧凑段落时会多缩进两字符，不能把这个缩进叠加到满宽图片上。
+    if (first and child(ppr, 'w:numPr') is None
+            and not (direct and (direct.hasAttribute('w:firstLine') or direct.hasAttribute('w:firstLineChars')))
+            and not any(p.getElementsByTagName(tag) for tag in ('m:oMath', 'w:footnoteReference', 'w:endnoteReference'))
+            and not any(text(t).strip() for t in p.getElementsByTagName('w:t'))):
+        if ppr is None:
+            ppr = element(p.ownerDocument, 'w:pPr')
+            p.insertBefore(ppr, p.firstChild)
+        if direct is None:
+            direct = element(p.ownerDocument, 'w:ind')
+            ppr.insertBefore(direct, child(ppr, 'w:jc') or child(ppr, 'w:rPr') or child(ppr, 'w:sectPr'))
+        direct.setAttribute('w:firstLineChars', '0')
+        direct.setAttribute('w:firstLine', '0')
+        first = 0
+    for inline in inlines:
+        # Pandoc 未写水平间距时，LibreOffice 仍会在两侧各留约 9 pt。
+        # 显式间距按原值保留，和 wp:extent 一样以 EMU 为单位。
+        limit = int((available - first) * 12700)
+        for attr in ('distL', 'distR'):
+            if not inline.hasAttribute(attr):
+                inline.setAttribute(attr, '0')
+            limit -= int(inline.getAttribute(attr))
+        if limit <= 0:
+            raise LayoutError('图片可用宽度不足，请检查段落缩进或表格列宽')
+        extent = child(inline, 'wp:extent')
+        cx, cy = number(extent, 'cx'), number(extent, 'cy')
+        if cx <= limit or cy <= 0:
+            continue
+        height = max(1, round(cy * limit / cx))
+        # Word 和 LibreOffice 都应看到相同的外框和图片本身尺寸。
+        picture = inline.getElementsByTagName('pic:pic')[0]
+        transform = child(child(picture, 'pic:spPr'), 'a:xfrm')
+        for size in (extent, child(transform, 'a:ext')):
+            if size is None:
+                continue
+            size.setAttribute('cx', str(limit))
+            size.setAttribute('cy', str(height))
 
 
 def layout_equations(xml, styles_xml, page_width=415.6, page_height=697.9):
@@ -296,6 +361,9 @@ def layout_equations(xml, styles_xml, page_width=415.6, page_height=697.9):
         ppr = child(p, 'w:pPr')
         style = child(ppr, 'w:pStyle')
         style_id = style.getAttribute('w:val') if style else ''
+        pictures = [n for n in p.getElementsByTagName('wp:inline') if n.getElementsByTagName('pic:pic')]
+        if pictures:
+            fit_images(p, pictures, widths[p], style_id or 'Normal', inherited)
         if style_id not in ('EquationNumbered', 'EquationPara'):
             continue
         displays = children(p, 'm:oMathPara')
@@ -303,7 +371,7 @@ def layout_equations(xml, styles_xml, page_width=415.6, page_height=697.9):
             continue  # latex 中转源码不改写为数学多行结构。
         em = number(inherited(style_id, 'w:rPr', 'w:sz'), 'w:val', 24) / 2
         indent = child(ppr, 'w:ind') or inherited(style_id, 'w:pPr', 'w:ind')
-        available = container_width(p, widths[p]) - (number(indent, 'w:left') + number(indent, 'w:right')) / 20
+        available = container_width(p, widths[p], inherited) - (number(indent, 'w:left') + number(indent, 'w:right')) / 20
         numbered = style_id == 'EquationNumbered'
         label = ''.join(text(n) for n in p.getElementsByTagName('w:t'))
         reserve = max(3 * em, glyph_width(label, em) + em) if numbered else 0

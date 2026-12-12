@@ -104,7 +104,10 @@ python3 md2docx.py example/submission.md -o /tmp/submission.docx --strict --numb
 ### Preparing a submission
 
 - Put each caption on its own line, e.g. `图 7：Overview` or `表 3: Results`. With `--number-captions`, the [sample](example/submission.md) produces figures 1 and 2 and table 1, using Word SEQ and REF fields. Grouped references such as `图 7、9`, `表 5 和 6` and `图 7 至 9` update each number. Counts such as `折线图 7 张` and `数据表 5 列` and chapter numbers such as `图 2.1` and `表 3-2` stay unchanged.
-- In `$$H = W h/w \label{eq:height} \tag{7}$$`, the tag is optional. Both `\eqref{eq:height}` and the number in `式（7）` refer to the same equation. Use `\ref{eq:height}` for the number alone. Forward references work. `--number none` leaves references as plain text.
+- In `$$H = W h/w \label{eq:height} \tag{7}$$`, the tag is optional. Both `\eqref{eq:height}` and the number in `式（7）` refer to the same equation. Use `\ref{eq:height}` for the number alone. Forward references work. Both `式（__7__）` and `式（**7**）` keep the number bold. `--number none` leaves references as plain text.
+- For superscripts and subscripts, use `10<sup>6</sup>` and `CO<sub>2</sub>`. Keep each pair of tags in the same paragraph and formatting context. Use one inline equation for nested scripts or expressions containing math.
+- Images wider than the available paragraph or table cell shrink proportionally. Smaller images retain their size.
+- Internal links keep the original heading ID. For example, `[Details](#图-7-分析)` still points to `# 图 7 分析` after the heading changes to 图 1 分析. Missing bookmarks trigger a warning in drafts and stop conversion with `--strict`.
 - Set an Obsidian embed's width in pixels with `![[plot.png|80]]` to keep its aspect ratio. Use `![[plot.png|120x90]]` to set both dimensions. Text aliases leave the size unchanged.
 - Cite with `[@size]` or `\cite{size,unit}`. With `--bibliography refs.bib`, citeproc lists the cited entries under the final heading or adds `参考文献`. The default style uses author and year. Supply `--csl numeric.csl` for a custom style. In LaTeX mode, use inline math in bibliography entries.
 

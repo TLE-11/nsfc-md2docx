@@ -619,7 +619,7 @@ def main():
             fix_note_images(zin, changed)
             changed['word/styles.xml'] = styles.encode('utf-8')
         except LayoutError as error:
-            sys.exit('[post] 公式排版失败: %s' % error)
+            sys.exit('[post] 排版失败: %s' % error)
         fd, temporary = tempfile.mkstemp(prefix='.md2docx-', suffix='.docx',
                                          dir=os.path.dirname(os.path.abspath(a.dst)))
         os.close(fd)
