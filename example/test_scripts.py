@@ -31,9 +31,9 @@ class ScriptTests(unittest.TestCase):
             shutil.copy2(source, cls.work)
         cls.out = cls.work / 'input.docx'
 
-    def convert(self, text, mode='omml', success=True):
+    def convert(self, text, mode='omml', success=True, options=()):
         (self.work / 'input.md').write_text(text, encoding='utf-8')
-        result = subprocess.run([sys.executable, 'md2docx.py', 'input.md', '--strict', '--math-mode', mode],
+        result = subprocess.run([sys.executable, 'md2docx.py', 'input.md', '--strict', '--math-mode', mode, *options],
                                 cwd=self.work, capture_output=True, text=True)
         log = result.stdout + result.stderr
         self.assertEqual(result.returncode == 0, success, log)
@@ -65,6 +65,57 @@ class ScriptTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIn('上下标', self.convert(text, success=False))
                 self.assertEqual(self.out.read_bytes(), previous)
+
+    def test_conditions_and_numeric_ranges_in_prose_tables_and_notes(self):
+        condition = '判断 p<α 且 z >0。'
+        ranges = '工作温度20~30℃，湿度40~60%。'
+        sentence = condition + ranges
+        text = (sentence + '\n\n| 项目 | 条件 |\n|---|---|\n| 甲 | ' + sentence + ' |\n\n'
+                '第1~3组与第4~6组，取值-1.2~-0.8、2.3~4.5；x<y and z > 0。见注[^a]。\n\n'
+                '[^a]: ' + sentence)
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                self.convert(text, mode)
+                with ZipFile(self.out) as z:
+                    body = z.read('word/document.xml')
+                    notes = z.read('word/footnotes.xml')
+                    visible = ''.join(ET.fromstring(body).itertext())
+                    self.assertEqual(visible.count(sentence), 2)
+                    self.assertIn(sentence, ''.join(ET.fromstring(notes).itertext()))
+                    self.assertIn('第1~3组与第4~6组，取值-1.2~-0.8、2.3~4.5；x<y and z > 0。', visible)
+                    self.assertEqual(script_runs(body) + script_runs(notes), [])
+
+    def test_ranges_keep_scripts_strikeout_code_and_link_targets(self):
+        text = ('CO~2~、H<sub>2</sub>O、x1~2~3，~~旧值~~。'
+                '[1~3、5~7](https://example.org/1~3,5~7) 和 `CO~2~`。'
+                '<span title="p and q">说明</span><!-- hidden --> 行内公式 $x_2$。')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                self.convert(text, mode)
+                with ZipFile(self.out) as z:
+                    body = z.read('word/document.xml')
+                    doc = ET.fromstring(body)
+                    self.assertEqual(script_runs(body), [('subscript', '2')] * 3)
+                    self.assertIn('1~3、5~7 和 CO~2~。说明', ''.join(doc.itertext()))
+                    self.assertIn(b'https://example.org/1~3,5~7', z.read('word/_rels/document.xml.rels'))
+                    struck = [r for r in doc.iter(W + 'r') if r.find(W + 'rPr/' + W + 'strike') is not None]
+                    self.assertEqual([''.join(r.itertext()) for r in struck], ['旧值'])
+
+    def test_range_endpoints_keep_reference_fields(self):
+        text = ('见图7~8和图9~10。\n\n见式（7）~（8）和式（9）~（10）。\n\n'
+                + '\n'.join('图%d：样本' % n for n in range(7, 11)) + '\n\n'
+                + '\n\n'.join('$$x=%d \\tag{%d}$$' % (n, n) for n in range(7, 11)))
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                self.convert(text, mode, options=('--number-captions',))
+                with ZipFile(self.out) as z:
+                    doc = ET.fromstring(z.read('word/document.xml'))
+                    visible = ''.join(doc.itertext())
+                    self.assertIn('见图1~2和图3~4。', visible)
+                    self.assertIn('见式（1）~（2）和式（3）~（4）。', visible)
+                    refs = [f.get(W + 'instr').split()[1] for f in doc.iter(W + 'fldSimple')
+                            if ' REF ' in f.get(W + 'instr')]
+                    self.assertEqual(refs, [kind + str(n) for kind in ('cap_fig_', 'eq_') for n in range(1, 5)])
 
     def test_verifier_rejects_lost_or_inverted_superscript(self):
         self.convert('10<sup>6</sup> cells')

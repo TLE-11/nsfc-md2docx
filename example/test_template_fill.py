@@ -60,12 +60,69 @@ class TemplateTests(unittest.TestCase):
                         pattern = rb'<w:style [^>]*w:styleId="' + remove_style.encode() + rb'".*?</w:style>'
                         data = re.sub(pattern, b'', data, flags=re.S)
                     out.writestr(n, data)
+        return self.fill(source, mode)
+
+    def fill(self, source, mode, *options):
         original = self.template.read_bytes()
         result = subprocess.run([sys.executable, 'md2docx.py', source, '--template', self.template.name,
-                                 '--math-mode', mode, '-o', self.out.name],
+                                 '--math-mode', mode, '-o', self.out.name, *options],
                                 cwd=self.work, capture_output=True, text=True)
         self.assertEqual(self.template.read_bytes(), original)
         return result
+
+    def test_template_fields_keep_only_referenced_properties(self):
+        subprocess.run(['pandoc', '-f', 'markdown', '-o', self.template.name], cwd=self.work,
+                       check=True, input='Cover AUTHOR\n\n{{正文}}', encoding='utf-8')
+        with ZipFile(self.template) as z:
+            base = {n: z.read(n) for n in z.namelist()}
+        dc = '{http://purl.org/dc/elements/1.1/}'
+        core = ET.fromstring(base['docProps/core.xml'])
+        for name, value in [('title', 'A & B'), ('subject', '申请类别'), ('creator', 'Alice'),
+                            ('description', 'private notes')]:
+            prop = core.find(dc + name)
+            if prop is None:
+                prop = ET.SubElement(core, dc + name)
+            prop.text = value
+        base['docProps/core.xml'] = ET.tostring(core)
+        title = (b'<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> TI</w:instrText></w:r>'
+                 b'<w:r><w:instrText>TLE \\* MERGEFORMAT</w:instrText></w:r>'
+                 b'<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>cached</w:t></w:r>'
+                 b'<w:r><w:fldChar w:fldCharType="end"/></w:r>')
+        subject = b'<w:fldSimple w:instr=" DOCPROPERTY &quot;Subject&quot; "><w:r><w:t>old</w:t></w:r></w:fldSimple>'
+        for location in ('cover', 'header_footer'):
+            parts = base.copy()
+            body = parts['word/document.xml']
+            if location == 'cover':
+                cover = title + subject
+            else:
+                cover = b'<w:fldSimple w:instr=" AUTHOR "/>'
+                refs = ''
+                for kind, tag, field in [('header', 'hdr', title), ('footer', 'ftr', subject)]:
+                    refs += f'<w:{kind}Reference w:type="default" r:id="{kind}1"/>'
+                    rel = f'<Relationship Id="{kind}1" Type="{R[1:-1]}/{kind}" Target="{kind}1.xml"/>'
+                    mime = f'application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}+xml'
+                    override = f'<Override PartName="/word/{kind}1.xml" ContentType="{mime}"/>'
+                    parts['word/_rels/document.xml.rels'] = parts['word/_rels/document.xml.rels'].replace(
+                        b'</Relationships>', rel.encode() + b'</Relationships>')
+                    parts['[Content_Types].xml'] = parts['[Content_Types].xml'].replace(
+                        b'</Types>', override.encode() + b'</Types>')
+                    parts[f'word/{kind}1.xml'] = (f'<w:{tag} xmlns:w="{W[1:-1]}"><w:p>'.encode()
+                                                  + field + f'</w:p></w:{tag}>'.encode())
+                body = body.replace(b'<w:sectPr>', b'<w:sectPr>' + refs.encode())
+            parts['word/document.xml'] = body.replace(b'</w:p>', cover + b'</w:p>', 1)
+            with ZipFile(self.template, 'w') as z:
+                for name, data in parts.items():
+                    z.writestr(name, data)
+            for mode in ('omml', 'latex'):
+                with self.subTest(location=location, mode=mode):
+                    r = self.fill('body.md', mode, '--strict')
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    with ZipFile(self.out) as z:
+                        result = ET.fromstring(z.read('docProps/core.xml'))
+                    self.assertEqual(result.findtext(dc + 'title'), 'A & B')
+                    self.assertEqual(result.findtext(dc + 'subject'), '申请类别')
+                    self.assertEqual(result.findtext(dc + 'creator') or '', 'Alice' if location == 'header_footer' else '')
+                    self.assertNotIn('private notes', ''.join(result.itertext()))
 
     def test_split_marker_and_relationships(self):
         # 加粗强制 Pandoc 将标记拆成三个 run。

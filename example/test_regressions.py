@@ -131,6 +131,36 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(out.read_bytes(), previous)
         self.assertEqual(pdf.read_bytes(), b'previous pdf')
 
+    def test_duplicate_bookmark_warns_and_blocks_strict(self):
+        text = '[甲](#group)\n\n# 甲组 {#group}\n\n# 乙组 {#group}'
+        _, _, log = self.convert('duplicated', text=text)
+        self.assertIn('注意: 书签名称重复', log)
+        out = self.work / 'duplicated-omml-all.docx'
+        previous = out.read_bytes()
+        _, _, log = self.convert('duplicated', text='新稿' + text, success=False, options=('--strict',))
+        self.assertIn('失败: 书签名称重复', log)
+        self.assertIn('group', log)
+        self.assertEqual(out.read_bytes(), previous)
+
+    def test_picture_links_in_body_and_footnotes(self):
+        text = ('[![](assets/plot.png) 详情](https://example.org/data#table) 见注[^a]。\n\n'
+                '# 结果 {#results}\n\n[^a]: [![](assets/plot.png)](#results)')
+        rel = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
+        _, parts, _ = self.convert('picture_links', text=text, options=('--strict',))
+        for part, target in [('document', 'https://example.org/data#table'), ('footnotes', '#results')]:
+            doc = ET.fromstring(parts['word/' + part + '.xml'])
+            rels = {n.get('Id'): n for n in ET.fromstring(parts['word/_rels/' + part + '.xml.rels'])}
+            click = doc.find('.//{*}docPr/{*}hlinkClick')
+            self.assertIsNotNone(click)
+            relation = rels[click.get(rel + 'id')]
+            self.assertTrue(relation.get('Type').endswith('/hyperlink'))
+            self.assertEqual(relation.get('Target'), target)
+            image = doc.find('.//{*}blip')
+            self.assertTrue(rels[image.get(rel + 'embed')].get('Type').endswith('/image'))
+            if part == 'document':
+                label = next(link for link in doc.iter(W + 'hyperlink') if '详情' in ''.join(link.itertext()))
+                self.assertEqual(label.get(rel + 'id'), click.get(rel + 'id'))
+
     def test_literal_ampersand_and_alignment(self):
         tree, _, _ = self.convert('literal_amp', text=(
             r'公司名称 $R\&D$ 和 $\text{R\&D}$。' + '\n\n' +
@@ -279,6 +309,22 @@ class ConversionTests(unittest.TestCase):
                 refs = [f.get(W + 'instr').split()[1] for f in tree.findall('.//w:fldSimple', NS)
                         if ' REF ' in f.get(W + 'instr', '')]
                 self.assertEqual(refs, ['eq_3', 'eq_4', 'eq_3', 'eq_4'])
+
+    def test_chapter_numbering_uses_visible_level_one_headings(self):
+        text = ('# 第一章 引言\n\n$$a=0$$\n\n::: {#details}\n\n# **第二章 方法** [@size]\n\n'
+                '由式（7）可知。\n\n$$b=1 \\tag{7}$$\n\n:::\n\n'
+                '第三章 结果\n==========\n\n$$c=2$$\n\n'
+                '第四章 小节\n----------\n\n~~~\n# 第五章 示例\n~~~\n\n'
+                '$$d=3 \\tag{9}$$\n\n另见式（9）。')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                doc, _, _ = self.convert('chapter_headings', mode, text=text, number_style='chapter',
+                                         options=['--strict', '--bibliography', str(ROOT / 'example/refs.bib')])
+                self.assertEqual(numbered_equations(doc),
+                                 ['a=0（1-1）', 'b=1（2-1）', 'c=2（3-1）', 'd=3（3-2）'])
+                refs = [(f.get(W + 'instr').split()[1], ''.join(f.itertext()))
+                        for f in doc.iter(W + 'fldSimple') if ' REF ' in f.get(W + 'instr')]
+                self.assertEqual(refs, [('eq_2', '2-1'), ('eq_4', '3-2')])
 
     def test_reference_literals_and_ambiguous_tags(self):
         for mode in ('omml', 'latex'):

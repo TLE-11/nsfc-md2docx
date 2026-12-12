@@ -99,6 +99,25 @@ class CaptionTests(unittest.TestCase):
                 both = ['cap_fig_1', 'cap_fig_2', 'cap_tbl_1', 'cap_tbl_2']
                 self.assertEqual(refs, both + ['cap_fig_2', 'cap_tbl_1'] + both)
 
+    def test_soft_wrapped_references_and_quantities(self):
+        text = ('如图 7、\n9 所示。另见表\n5。\n\n'
+                '结合图 7 和 9 名专家的评分，参照表 5 与 11 位评审的意见。'
+                '如图 7 与 **9**\n名研究员所示。图 9 位于下页。\n\n'
+                '另见图 7、\n\n9 是下一段的数字。\n\n'
+                '图 7：甲\n图 9：乙\n表 5：丙')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                doc, _ = self.convert(text, '--number-captions', '--strict', '--math-mode', mode)
+                paragraphs = [''.join(p.itertext()).replace(' ', '') for p in doc.iter(W + 'p')]
+                self.assertEqual(paragraphs[:4], [
+                    '如图1、2所示。另见表1。',
+                    '结合图1和9名专家的评分，参照表1与11位评审的意见。如图1与9名研究员所示。图2位于下页。',
+                    '另见图1、', '9是下一段的数字。'])
+                refs = [f.get(W + 'instr').split()[1] for f in doc.iter(W + 'fldSimple')
+                        if ' REF ' in f.get(W + 'instr')]
+                self.assertEqual(refs, ['cap_fig_1', 'cap_fig_2', 'cap_tbl_1', 'cap_fig_1',
+                                        'cap_tbl_1', 'cap_fig_1', 'cap_fig_2', 'cap_fig_1'])
+
     def test_bold_series_preserves_formatting_and_targets(self):
         text = '见图 __7__、__9__。另见**图 7**、**9**。\n\n图 7：甲\n图 9：乙'
         doc, _ = self.convert(text, '--number-captions', '--strict')

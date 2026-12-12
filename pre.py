@@ -19,6 +19,7 @@ import os
 import re
 import stat
 import sys
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
@@ -449,7 +450,7 @@ def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
 # ------------------------------------------------- 8. 编号分配与交叉引用
 
 EQ_MARK = re.compile(r'⟦EQ:(\d+)⟧')
-H1_NUM = re.compile(r'^#\s+(?:(\d+)|第\s*(\d+|[一二三四五六七八九]?十[一二三四五六七八九]?'
+H1_NUM = re.compile(r'^(?:(\d+)|第\s*(\d+|[一二三四五六七八九]?十[一二三四五六七八九]?'
                     r'|[零一二三四五六七八九])\s*章)')
 
 
@@ -463,6 +464,46 @@ def chapter_number(match):
     if not sep:
         return str(digits.index(value))
     return str(10 * digits.index(tens or '一') + digits.index(ones or '零'))
+
+
+def _heading_text(node):
+    """保留标题文字和词间空格，忽略加粗等行内格式、链接地址和脚注内容。"""
+    if isinstance(node, list):
+        return ''.join(_heading_text(item) for item in node)
+    if not isinstance(node, dict) or node.get('t') == 'Note':
+        return ''
+    if node.get('t') == 'Str':
+        return node['c']
+    if node.get('t') in ('Space', 'SoftBreak'):
+        return ' '
+    return _heading_text(node.get('c'))
+
+
+def _equation_chapters(text):
+    """按 Pandoc 识别的一级标题确定每个公式的章号，兼容 Setext 和带格式的标题。"""
+    from md2docx import _pandoc_json, which_pandoc
+    chapters, chapter = {}, None
+
+    def visit(node):
+        nonlocal chapter
+        if isinstance(node, list):
+            for item in node:
+                visit(item)
+        if not isinstance(node, dict):
+            return
+        kind, content = node.get('t'), node.get('c')
+        if kind == 'Header' and content[0] == 1:
+            match = H1_NUM.match(_heading_text(content[2]))
+            if match:
+                chapter = chapter_number(match)
+        if kind == 'Str':
+            for index in EQ_MARK.findall(content):
+                chapters[index] = chapter
+        else:
+            visit(content)
+
+    visit(_pandoc_json(which_pandoc(), text)['blocks'])
+    return chapters
 
 
 def _optional_bold(pattern):
@@ -526,28 +567,25 @@ def assign_numbers(text, stats, equations, number='all', style='plain'):
         index[key] = target
 
     seq_global = 0
-    seq_chapter = 0
-    chapter = None
+    chapter_counts = Counter()
+    chapters = _equation_chapters(text) if style == 'chapter' and equations and number != 'none' else {}
     out_lines = []
 
     for in_code, ln in iter_noncode_lines(text):
         if in_code:
             out_lines.append(ln)
             continue
-        h = H1_NUM.match(ln)
-        if h:
-            chapter = chapter_number(h)
-            seq_chapter = 0
 
         def on_mark(m):
-            nonlocal seq_global, seq_chapter
+            nonlocal seq_global
             origtag, labels = equations[int(m.group(1))]
             if number == 'none' or (number == 'tag' and not (origtag or labels)):
                 return ''
             seq_global += 1
-            seq_chapter += 1
-            if style == 'chapter' and chapter:
-                num = '%s-%d' % (chapter, seq_chapter)
+            chapter = chapters.get(m[1])
+            if chapter:
+                chapter_counts[chapter] += 1
+                num = '%s-%d' % (chapter, chapter_counts[chapter])
             else:
                 num = str(seq_global)
             bmk = 'eq_%d' % seq_global
