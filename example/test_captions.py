@@ -82,6 +82,44 @@ class CaptionTests(unittest.TestCase):
                          ['图7', '式（8）'])
         self.assertEqual(len(list(doc.iter(W + 'drawing'))), 2)
 
+    def test_quantities_and_grouped_references(self):
+        counts = '绘制折线图 7 张，生成统计表 5 张。每张数据表 5 列，共 100 行。另有插图 12 幅。'
+        text = (counts + '\n\n如图 7、9 所示，见表 5 和 6。图 **9** 与 5 个样本。'
+                '表 5 列出了参数。图 7 至 9，表 5～6。\n\n'
+                '图 7：甲\n图 9：乙\n表 5：丙\n表 6：丁')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                doc, _ = self.convert(text, '--number-captions', '--math-mode', mode, '--strict')
+                paragraphs = list(doc.iter(W + 'p'))
+                self.assertEqual(''.join(paragraphs[0].itertext()), counts)
+                self.assertEqual(''.join(paragraphs[1].itertext()),
+                                 '如图 1、2 所示，见表 1 和 2。图 2 与 5 个样本。表 1 列出了参数。图 1 至 2，表 1～2。')
+                refs = [f.get(W + 'instr').split()[1] for f in doc.iter(W + 'fldSimple')
+                        if ' REF ' in f.get(W + 'instr')]
+                both = ['cap_fig_1', 'cap_fig_2', 'cap_tbl_1', 'cap_tbl_2']
+                self.assertEqual(refs, both + ['cap_fig_2', 'cap_tbl_1'] + both)
+
+    def test_bold_series_preserves_formatting_and_targets(self):
+        text = '见图 __7__、__9__。另见**图 7**、**9**。\n\n图 7：甲\n图 9：乙'
+        doc, _ = self.convert(text, '--number-captions', '--strict')
+        first = next(doc.iter(W + 'p'))
+        self.assertEqual(''.join(first.itertext()), '见图 1、2。另见图 1、2。')
+        fields = list(first.iter(W + 'fldSimple'))
+        self.assertEqual([f.get(W + 'instr').split()[1] for f in fields], ['cap_fig_1', 'cap_fig_2'] * 2)
+        self.assertTrue(all(f.find('.//' + W + 'b') is not None for f in fields))
+
+    def test_strict_rejects_missing_group_member_and_colliding_manual_caption(self):
+        for text, issue in [('见图7、9。\n\n图7：结果', '找不到图 9'),
+                            ('![图 1：主流程](plot.png)\n\n![[plot.png]]\n图 7：另一方案',
+                             '手工题注图 1 与自动编号重复')]:
+            with self.subTest(issue=issue):
+                _, log = self.convert(text, '--number-captions')
+                self.assertIn(issue, log)
+                old = self.out.read_bytes()
+                _, log = self.convert(text, '--number-captions', '--strict', success=False)
+                self.assertIn(issue, log)
+                self.assertEqual(self.out.read_bytes(), old)
+
     def test_ambiguous_and_missing_references(self):
         text = '图 7：第一幅\n图 7：第二幅\n\n如图 7 和表 3 所示。'
         doc, log = self.convert(text, '--number-captions')

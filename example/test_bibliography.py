@@ -64,8 +64,40 @@ class BibliographyTests(unittest.TestCase):
 
     def test_csl_and_existing_heading(self):
         text = r'正文 \cite{li,wu}，另见 [@wu]。' '\n\n# 参考文献'
-        paras, _, _ = self.convert(text, '--bibliography', self.bib.name, '--csl', 'numeric.csl')
-        self.assertEqual(paras, ['正文 [1, 2]，另见 [2]。', '参考文献', '[1] 协同调度策略研究', '[2] 分布式系统'])
+        for tail in ('', '\n\n<!-- 自动生成 -->\n\n  <!-- 留作说明 -->'):
+            with self.subTest(tail=tail):
+                paras, _, _ = self.convert(text + tail, '--bibliography', self.bib.name,
+                                           '--csl', 'numeric.csl', '--strict')
+                self.assertEqual(paras, ['正文 [1, 2]，另见 [2]。', '参考文献',
+                                         '[1] 协同调度策略研究', '[2] 分布式系统'])
+
+    def test_conflicting_keys_warn_once_and_block_strict_output(self):
+        bib = self.work / '冲突.bib'
+        bib.write_text(self.bib.read_text(encoding='utf-8') +
+                       '@book{li, title={第二篇论文}, year={2017}}\n'
+                       '@book{wu, title={第二本书}, year={2023}}\n', encoding='utf-8')
+        text = r'正文 [@li]，另见 \cite{wu,li}。'
+        paras, _, log = self.convert(text, '--bibliography', bib.name)
+        self.assertEqual(log.count('文献键重复且对应不同条目：li、wu'), 1)
+        self.assertIn('第二篇论文', ''.join(paras))
+        self.assertIn('第二本书', ''.join(paras))
+        previous = self.out.read_bytes()
+        self.convert(text, '--bibliography', bib.name, '--strict', error='li、wu')
+        self.assertEqual(self.out.read_bytes(), previous)
+
+    def test_only_ambiguous_cited_keys_are_blocked(self):
+        bib = self.work / 'valid.bib'
+        bib.write_text('@book{Li:2025-A, title={甲}, year={2025}}\n'
+                       '@book{Li:2025-A, year={2025}, title={甲}}\n'
+                       '@book{li:2025-A, title={乙}, year={2026}}\n'
+                       '% @book{Li:2025-A, title={注释}}\n'
+                       '@comment{ @book{li:2025-A, title={另一条注释}} }\n'
+                       '@book{unused, title={丙}}\n@book{unused, title={丁}}\n', encoding='utf-8')
+        text = r'正文 [@Li:2025-A]，另见 \cite{li:2025-A}。代码 `[@unused]`。'
+        paras, _, log = self.convert(text, '--bibliography', bib.name, '--strict')
+        self.assertNotIn('文献键重复', log)
+        self.assertIn('甲', ''.join(paras[2:]))
+        self.assertIn('乙', ''.join(paras[2:]))
 
     def test_latex_formula_in_bibliography(self):
         paras, _, _ = self.convert('模型 $A+B$ 见 [@math]。', '--bibliography', self.bib.name,

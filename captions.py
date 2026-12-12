@@ -8,12 +8,19 @@ import pre
 
 KINDS = {'图': 'Figure', '表': 'Table'}
 TITLE = re.compile(r'^ {0,3}(?:\*\*|__)?([图表])[ \t]*([0-9]+)(?:\*\*|__)?[ \t]*[：:]')
+# “折线图 7 张”“数据表 5 列”是数量，“表 5 列出结果”仍是引用。
+# 每个数字都单独检查，避免把“见图 7 和 5 个样本”中的 5 当作图号。
+ITEM = (r'(?:\*\*[0-9]+\*\*|__[0-9]+__|[0-9]+)(?![0-9A-Za-z]|[.．–—－-][0-9])'
+        r'(?!(?:\*\*|__)?[ \t]*(?:[张幅份个项条页种次套行年月日点%％]|'
+        r'列(?!出|举|明|示|有|为|入)|组(?!成)))')
+# 允许首项连同“图”一起加粗，如 **图 7**、**9**。只替换数字，保留原标记。
+SERIES = ITEM + r'(?:(?:\*\*|__)?[ \t]*[、和及与或至~～][ \t]*' + ITEM + r')*'
 # 已有 Markdown 链接保留自己的跳转目标，不在链接内嵌套 REF 域。
 # 跳过公式、图片替代文本、普通词及不同编号体系（如图 2.1、表 3-2）。
 REFERENCE = re.compile(
     pre.REF_LITERAL + r'|https?://[^\s，。；]+'
     r'|(?P<kind>(?<![地视意蓝草截插试版拼绘构附])图|(?<![列代发报填制图附手钟仪])表)'
-    r'[ \t]*(?P<old>[0-9]+)(?![0-9A-Za-z]|[.．–—－-][0-9])', re.M)
+    r'[ \t]*' + SERIES, re.M)
 TOKEN = re.compile(r'⟦CAP(SEQ|REF):(Figure|Table):([0-9]+)⟧')
 
 
@@ -45,15 +52,20 @@ def prepare(text, stats):
         return '⟦CAPSEQ:%s:%d⟧' % (KINDS[kind], counts[kind])
 
     def reference(match):
-        kind, old = match.group('kind', 'old')
+        kind = match.group('kind')
         if not kind:
             return match[0]
-        if (kind, old) not in targets:
-            warnings.append('找不到%s %s 的题注，引用保留原文' % (kind, old))
-        number = targets.get((kind, old))
-        if number is None:
-            return match[0]
-        return match[0][:-len(old)] + '⟦CAPREF:%s:%d⟧' % (KINDS[kind], number)
+
+        def replace_number(item):
+            old = item[0]
+            if (kind, old) not in targets:
+                warnings.append('找不到%s %s 的题注，引用保留原文' % (kind, old))
+            number = targets.get((kind, old))
+            if number is None:
+                return old
+            return '⟦CAPREF:%s:%d⟧' % (KINDS[kind], number)
+
+        return re.sub(r'[0-9]+', replace_number, match[0])
 
     return pre.map_references(separate_titles(text, mark), REFERENCE, reference)
 
@@ -90,7 +102,7 @@ def render(xml, ids):
     return post.RUN_RE.sub(replace_run, xml)
 
 
-def verify(prepared, parts):
+def verify(prepared, parts, numbering_issues):
     """核对域的目标与显示值，以及题注编号和书签的实际绑定。"""
     expected = Counter(TOKEN.findall(prepared))
     if not expected:
@@ -101,6 +113,15 @@ def verify(prepared, parts):
         root = ET.fromstring(data)
         names.update(b.get(w + 'name') for b in root.iter(w + 'bookmarkStart'))
         for para in root.iter(w + 'p'):
+            # Pandoc 也会把独立图片的说明输出为题注。图片替代文本不能被改写，
+            # 但实际显示的手工编号不能悄悄撞上自动编号。
+            style = para.find(w + 'pPr/' + w + 'pStyle')
+            if style is not None and style.get(w + 'val') in ('Caption', 'ImageCaption', 'TableCaption'):
+                title = TITLE.match(''.join(para.itertext()).strip())
+                if (title and expected['SEQ', KINDS[title[1]], title[2]]
+                        and not any(' SEQ ' in f.get(w + 'instr', '') for f in para.iter(w + 'fldSimple'))):
+                    numbering_issues.append('手工题注%s %s 与自动编号重复，请将题注单独写在一行'
+                                            % title.groups())
             for index, node in enumerate(para):
                 if node.tag != w + 'fldSimple':
                     continue

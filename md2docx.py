@@ -147,7 +147,7 @@ def check_output_paths(src, ref, out, pdf, bibliography=None, csl=None):
 
 def submission_issues(stats):
     """按预处理时实际遇到的问题汇总，核对原稿不依赖成品中的提示文字。"""
-    checks = [('img_missing', '缺图'), ('placeholders', '图占位'),
+    checks = [('img_missing', '缺图'), ('img_ambiguous', '同名图片'), ('placeholders', '图占位'),
               ('ref_unresolved', '未解析的公式引用'), ('dup_tags', '重复公式编号'),
               ('dup_labels', '重复公式标签'), ('caption_warnings', '图表编号或引用问题')]
     issues = []
@@ -276,6 +276,8 @@ def main():
         verify = [py, os.path.join(HERE, 'verify.py'), a.src, candidate,
                   '--math-mode', a.math_mode, '--number', a.number,
                   '--prepared-md', pre_md, '--pre-report', report] + captions
+        if a.strict:
+            verify.append('--strict')
         if a.bibliography:
             verify += ['--bibliography', a.bibliography]
         if a.csl:

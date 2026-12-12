@@ -76,6 +76,7 @@ def main():
     ap.add_argument('--prepared-md', help='预处理 Markdown，用于核对已解析图片及引用')
     ap.add_argument('--pre-report', help='预处理报告，用于核对 Obsidian 图片内容')
     ap.add_argument('--number-captions', action='store_true')
+    ap.add_argument('--strict', action='store_true')
     ap.add_argument('--bibliography')
     ap.add_argument('--csl')
     a = ap.parse_args()
@@ -245,7 +246,7 @@ def main():
         prepared = open(a.prepared_md, encoding='utf-8').read()
         if a.number_captions:
             import captions
-            fail.extend(captions.verify(prepared, parts))
+            fail.extend(captions.verify(prepared, parts, fail if a.strict else warn))
         expected_missing = [post.missing_name(m) for m in post.MISSING_IMAGE.finditer(prepared)]
         if sorted(expected_missing) != sorted(missing_images):
             fail.append('缺图占位的文件名或数量不符: 预期 %d 处 -> 产出 %d 处'
