@@ -106,8 +106,9 @@ python3 md2docx.py example/submission.md -o /tmp/submission.docx --strict --numb
 - Put each caption on its own line, e.g. `图 7：Overview` or `表 3: Results`. With `--number-captions`, the [sample](example/submission.md) produces figures 1 and 2 and table 1, using Word SEQ and REF fields. Grouped references such as `图 7、9`, `表 5 和 6` and `图 7 至 9` update each number. Counts such as `折线图 7 张` and `数据表 5 列` and chapter numbers such as `图 2.1` and `表 3-2` stay unchanged.
 - In `$$H = W h/w \label{eq:height} \tag{7}$$`, the tag is optional. Both `\eqref{eq:height}` and the number in `式（7）` refer to the same equation. Use `\ref{eq:height}` for the number alone. Forward references work. Both `式（__7__）` and `式（**7**）` keep the number bold. `--number none` leaves references as plain text.
 - For superscripts and subscripts, use `10<sup>6</sup>` and `CO<sub>2</sub>`. Keep each pair of tags in the same paragraph and formatting context. Use one inline equation for nested scripts or expressions containing math.
-- Images wider than the available paragraph or table cell shrink proportionally. Smaller images retain their size.
-- Internal links keep the original heading ID. For example, `[Details](#图-7-分析)` still points to `# 图 7 分析` after the heading changes to 图 1 分析. Missing bookmarks trigger a warning in drafts and stop conversion with `--strict`.
+- Images shrink proportionally to fit the paragraph or table cell width and the available page height. Image links such as `[![](plot.png)](https://example.org/data)` remain clickable in PDF previews.
+- Internal links keep the original heading ID. For example, `[Details](#图-7-分析)` still points to `# 图 7 分析` after the heading changes to 图 1 分析. Missing or duplicate bookmarks trigger a warning in drafts and stop conversion with `--strict`.
+- Figure and table references can span a soft line break. In `图 7 和 9 名专家`, only the figure number changes. Conditions like `p<α 且 z >0` and paired ranges like `20~30℃，湿度40~60%` keep their symbols. Use `\~` for a literal tilde in ambiguous text.
 - Set an Obsidian embed's width in pixels with `![[plot.png|80]]` to keep its aspect ratio. Use `![[plot.png|120x90]]` to set both dimensions. Text aliases leave the size unchanged.
 - Cite with `[@size]` or `\cite{size,unit}`. With `--bibliography refs.bib`, citeproc lists the cited entries under the final heading or adds `参考文献`. The default style uses author and year. Supply `--csl numeric.csl` for a custom style. In LaTeX mode, use inline math in bibliography entries.
 
@@ -125,7 +126,7 @@ To keep a cover page, fixed text, tables, headers and footers, put `{{正文}}` 
 python3 md2docx.py proposal.md -o result.docx --template form.docx --strict --number-captions --bibliography refs.bib
 ```
 
-The converter checks the generated text before inserting it into the template. Review fixed content and final page layout separately. All sections must have the same usable page dimensions. The converter rejects templates with footnotes, endnotes, comments or bookmark names that conflict with the generated document. The original template stays intact.
+The converter checks the generated text before inserting it into the template. It preserves title, subject and author properties referenced by fields in the fixed body, headers and footers. Review fixed content and final page layout separately. All sections must have the same usable page dimensions. The converter rejects templates with footnotes, endnotes, comments or bookmark names that conflict with the generated document. The original template stays intact.
 
 ## Regression tests
 
@@ -223,7 +224,7 @@ document contains none.
 
 By default Word uses `SEQ` fields for numbers and `REF` fields for references to
 bookmarked numbers. F9 updates both. Chapter numbering restarts at 1 in each
-numbered chapter and uses static labels.
+numbered chapter and uses static labels. Bold text and Setext level-one headings are supported.
 
 **Renumbering would scramble existing references**, so pre.py builds an
 `old \tag → new number` map and rewrites the `式（n）` references in the body text.
@@ -387,8 +388,8 @@ an additional requirement for ordinary conversion):
 python3 example/test_layout.py --output-dir /tmp/nsfc-layout
 ```
 
-It renders 14 documents, checks horizontal and vertical PDF bounds, equation
-terms, pagination, text following boxed formulas, links, numbering and list order, and verifies rejection of an
+It checks horizontal and vertical PDF bounds, equation terms, pagination, text
+following boxed formulas, image clipping, clickable links, numbering and list order, and verifies rejection of an
 oversized 200-term equation. DOCX/PDF outputs are retained for visual inspection.
 
 DOCX output is replaced only after validation succeeds. PDF previews are exported

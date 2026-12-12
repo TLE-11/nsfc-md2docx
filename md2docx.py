@@ -43,7 +43,7 @@ PANDOC_FROM = ('markdown+tex_math_dollars-yaml_metadata_block'
 # Pandoc 可能把两个不等式之间的文字解析成无属性值的 HTML 标签。
 # 限定为两个操作数和连接词，不展开真实标签、带属性的标记或注释。
 COMPARISON = re.compile(
-    r'<[\w.]+(?:\s+(?:and|or|then|[\u4e00-\u9fff]+)\s+|\s*[\u4e00-\u9fff]\s*)[\w.]+>',
+    r'<[\w.]+(?:\s+(?:and|or|then|[\u4e00-\u9fff]+)\s+|\s*[\u4e00-\u9fff]\s*)[\w.]+\s*>',
     re.I)
 
 
@@ -78,8 +78,32 @@ def which_soffice():
 SCRIPT_TAG = re.compile(r'<(/?)(sup|sub)(?=[\s/>])', re.I)
 
 
-def _html_scripts(node, inside=None):
-    """在 Pandoc 同一组行内元素中配对 HTML 上下标，不扫描代码或链接地址。"""
+def _range_text(inlines, index):
+    """20~30℃，湿度40~60% 会被解析成 20、下标「30℃，湿度40」、60%。"""
+    if not 0 < index < len(inlines) - 1:
+        return None
+    left, sub, right = inlines[index - 1:index + 2]
+    if (left.get('t') != 'Str' or right.get('t') != 'Str'
+            or len(sub['c']) != 1 or sub['c'][0]['t'] != 'Str'):
+        return None
+    parts = [left['c'], sub['c'][0]['c'], right['c']]
+    # 自动编号后的「图7~8和图9~10」「式（7）~（8）和式（9）~（10）」含引用标记。
+    # 仅判断边界时读出数字，写入 DOCX 时仍需原标记生成 REF 域。
+    if any('⟦' in s for s in parts):
+        from captions import TOKEN
+        from post import EQREF_TOKEN
+        parts = [EQREF_TOKEN.sub(r'\3', TOKEN.sub(r'\3', s)) for s in parts]
+    before, middle, after = parts
+    # 两个波浪号都须紧邻数字，且中间有区间分隔符或汉字，避免改动 CO~2~ 和单个数字下标。
+    if (re.search(r'\d[)）]?$', before) and re.match(r'[(（]?[+−-]?\d', after)
+            and re.match(r'[(（]?[+−-]?\d', middle) and re.search(r'\d[)）]?$', middle)
+            and re.search(r'[,，、;；\u4e00-\u9fff]', middle)):
+        return {'t': 'Str', 'c': '~' + sub['c'][0]['c'] + '~'}
+    return None
+
+
+def _normalize_scripts(node, inside=None):
+    """在同组行内节点中区分数字范围、原生上下标和 HTML 标签，不扫描代码或链接地址。"""
     if isinstance(node, dict):
         kind = node.get('t')
         if inside == 'html' and kind in ('Superscript', 'Subscript', 'Math'):
@@ -87,17 +111,19 @@ def _html_scripts(node, inside=None):
         if kind in ('Superscript', 'Subscript'):
             inside = 'native'
         for value in node.values():
-            _html_scripts(value, inside)
+            _normalize_scripts(value, inside)
     elif isinstance(node, list):
         output, opened = [], None
-        for item in node:
+        for index, item in enumerate(node):
             tag = None
+            if isinstance(item, dict) and item.get('t') == 'Subscript':
+                item = _range_text(node, index) or item
             if isinstance(item, dict) and item.get('t') == 'RawInline':
                 fmt, value = item['c']
                 if fmt == 'html':
                     tag = SCRIPT_TAG.match(value)
             if not tag:
-                _html_scripts(item, 'html' if opened else inside)
+                _normalize_scripts(item, 'html' if opened else inside)
                 (output[-1]['c'] if opened else output).append(item)
                 continue
             closing, name = tag[1], tag[2].lower()
@@ -222,8 +248,8 @@ def parse_markdown(text, bibliography=None, csl=None, strict=False, quiet=False,
     document = _pandoc_json(pandoc, text, keep_text)
     if source and '⟦' in text:
         document = _restore_heading_ids(pandoc, document, source, text, keep_text)
-    if SCRIPT_TAG.search(text):
-        _html_scripts(document['blocks'])
+    if '~' in text or SCRIPT_TAG.search(text):
+        _normalize_scripts(document['blocks'])
     if bibliography:
         from bibliography import apply_bibliography
         try:

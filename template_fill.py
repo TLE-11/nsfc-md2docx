@@ -1,6 +1,7 @@
 """把已校验的正文插回作为 Pandoc reference 的 DOCX 模板。"""
 import os
 from pathlib import Path
+import re
 import tempfile
 from xml.dom import XMLNS_NAMESPACE, minidom
 from xml.parsers.expat import ExpatError
@@ -12,6 +13,10 @@ from equation_layout import section_height, section_width
 W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 WP = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'
+DC = 'http://purl.org/dc/elements/1.1/'
+CORE = 'docProps/core.xml'
+CORE_FIELDS = {'TITLE': 'title', 'SUBJECT': 'subject', 'AUTHOR': 'creator'}
+PROPERTY_FIELD = re.compile(r'^\s*(?:(?:DOCPROPERTY|INFO)\s+)?("?)(\w+)\1(?=\s|\\|$)', re.I)
 DOCUMENT = 'word/document.xml'
 RELS = 'word/_rels/document.xml.rels'
 NUMBERING = 'word/numbering.xml'
@@ -64,6 +69,7 @@ def _relationships(template, candidate, body):
 
     lookup = {key(n): i for i, n in current.items()}
     files = set(candidate.namelist())
+    headers_and_footers = set()
     for node in body.getElementsByTagName('*'):
         for attr in node.attributes.values():
             if attr.namespaceURI != R:
@@ -84,8 +90,54 @@ def _relationships(template, candidate, body):
             elif (not kind.endswith(('/image', '/header', '/footer')) or key(rel) not in lookup
                   or mode == 'External' or 'word/' + target not in files):
                 raise ValueError('无法保留模板中的关联内容：' + target)
+            elif kind.endswith(('/header', '/footer')):
+                headers_and_footers.add('word/' + target)
             attr.value = lookup[key(rel)]
-    return dst.toxml(encoding='utf-8')
+    return dst.toxml(encoding='utf-8'), headers_and_footers
+
+
+def _field_instructions(root):
+    """复杂域的指令可以拆在多个 run 中，不能把缓存的显示文字当作域代码。"""
+    stack = []
+    for node in _word(root, '*'):
+        if node.localName == 'fldSimple':
+            yield node.getAttributeNS(W, 'instr')
+        elif node.localName == 'fldChar':
+            kind = node.getAttributeNS(W, 'fldCharType')
+            if kind == 'begin':
+                stack.append([])
+            elif kind == 'end' and stack:
+                yield ''.join(stack.pop())
+        elif node.localName == 'instrText' and stack:
+            stack[-1].extend(n.data for n in node.childNodes if n.nodeType == n.TEXT_NODE)
+
+
+def _field_properties(template, candidate, body, headers_and_footers, changes):
+    """只保留固定内容实际引用的属性，避免带入无关作者、批注和编辑记录。"""
+    if CORE not in template.namelist():
+        return
+    needed = set()
+    roots = [body] + [minidom.parseString(candidate.read(part)) for part in headers_and_footers]
+    for root in roots:
+        for code in _field_instructions(root):
+            match = PROPERTY_FIELD.match(code)
+            if match and match[2].upper() in CORE_FIELDS:
+                needed.add(CORE_FIELDS[match[2].upper()])
+    if not needed:
+        return
+    src = minidom.parseString(template.read(CORE))
+    dst = minidom.parseString(candidate.read(CORE))
+    for name in sorted(needed):
+        original = src.getElementsByTagNameNS(DC, name)
+        if not original:
+            continue
+        value = ''.join(n.data for n in original[0].childNodes
+                        if n.nodeType in (n.TEXT_NODE, n.CDATA_SECTION_NODE))
+        for old in list(dst.getElementsByTagNameNS(DC, name)):
+            old.parentNode.removeChild(old)
+        prop = dst.documentElement.appendChild(dst.createElementNS(DC, 'dc:' + name))
+        prop.appendChild(dst.createTextNode(value))
+    changes[CORE] = dst.toxml(encoding='utf-8')
 
 
 def _separate_ids(body, generated):
@@ -215,7 +267,9 @@ def _merge(template, candidate):
         if style.getAttributeNS(W, 'val') not in defined:
             style.parentNode.removeChild(style)
     _preserve_page_break(marker, generated, styles)
-    changes = {RELS: _relationships(template, candidate, body)}
+    relationships, headers_and_footers = _relationships(template, candidate, body)
+    changes = {RELS: relationships}
+    _field_properties(template, candidate, body, headers_and_footers, changes)
     _lists(template, candidate, body, styles, changes)
     for child in generated.childNodes:
         if child.nodeType == child.ELEMENT_NODE and child.localName != 'sectPr':

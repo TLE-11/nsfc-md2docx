@@ -90,6 +90,38 @@ def check_images(pdf, expected_widths, table=False):
         return {'visible_widths_pt': widths}
 
 
+def check_tall_image(pdf):
+    """核对整张长图的可见高度，PDF 对象本身可能比页面还高。"""
+    import pdfplumber
+    with pdfplumber.open(pdf) as document:
+        images = [(p, img) for p in document.pages for img in p.images]
+        assert len(images) == 1, '长图丢失或重复'
+        page, img = images[0]
+        assert img['top'] >= 71 and img['bottom'] <= page.height - 71, '长图越出版心'
+        assert 600 < img['height'] < 698 and abs(img['width'] - img['height'] * .2) < 1, '长图缩放错误'
+        raster = page.to_image(resolution=144).original.convert('RGB')
+        col = int(img['x0'] + img['x1'])
+        visible = sum(b - r > 50 for r, _, b in (raster.getpixel((col, y)) for y in range(raster.height))) / 2
+        assert abs(visible - img['height']) < 1, '长图底部被裁切'
+        return {'height_pt': round(img['height'], 2), 'visible_pt': visible}
+
+
+def check_picture_links(pdf):
+    import pdfplumber
+    with pdfplumber.open(pdf) as document:
+        page = document.pages[0]
+        pics = sorted(page.images, key=lambda img: img['top'])
+        assert len(pics) == 3
+        for pic, url in zip(pics, ('https://example.org/a', 'https://example.org/b', None)):
+            matches = [a for a in page.annots if all(abs(a[key] - pic[key]) < 1
+                       for key in ('x0', 'x1', 'top', 'bottom'))]
+            assert any(a.get('uri') == url if url else a['data'].get('Dest') for a in matches), '图片链接缺失或错位'
+        label = next(w for w in page.extract_words() if w['text'] == 'Details')
+        assert any(a.get('uri') == 'https://example.org/b' and a['x0'] <= label['x0'] + 1
+                   and a['x1'] >= label['x1'] - 1 for a in page.hyperlinks), '图片旁的链接文字不可点击'
+        return {'images_with_links': len(pics)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-dir', required=True)
@@ -150,7 +182,15 @@ def main():
         pdf = convert_render('image_body', 'Figure results.\n\n![](plot.png){width=800px}\n\n'
                              '[Source](https://example.com/source) ![](plot.png){width=80px} Tail 123.\n')
         results['image_body'] = check_images(pdf, [415, 60])
-        for name in ('image_table', 'image_body'):
+        # 两种图都要触发按高度缩放。表格里的图即使先缩到列宽，仍会超过页高。
+        tall = '![](plot.png){width=360px height=1800px}'
+        results['image_tall'] = check_tall_image(convert_render('image_tall', 'Start.\n\n' + tall + '\n\nEnd.'))
+        results['table_tall'] = check_tall_image(convert_render(
+            'table_tall', '| Step | Diagram |\n|---|---|\n| ' + tall + ' | Text |\n'))
+        results['image_links'] = check_picture_links(convert_render(
+            'image_links', '[![](plot.png)](https://example.org/a)\n\n'
+            '[![](plot.png) Details](https://example.org/b)\n\n[![](plot.png)](#target)\n\n# Target'))
+        for name in ('image_table', 'image_body', 'image_tall', 'table_tall', 'image_links'):
             print('PASS', name, results[name], flush=True)
 
         for name, content, ref, numbering, terms in cases:

@@ -279,7 +279,7 @@ def container_width(node, page, inherited=None):
     return page
 
 
-def fit_images(p, inlines, page, style_id, inherited):
+def fit_images(p, inlines, page_width, page_height, style_id, inherited):
     """按段落缩进与图片间距计算可用宽度，保留原有文字、链接和图片关系。"""
     ppr = child(p, 'w:pPr')
     direct = child(ppr, 'w:ind')
@@ -297,7 +297,12 @@ def fit_images(p, inlines, page, style_id, inherited):
                     return number(props, name) / 20
         return 0
 
-    available = container_width(p, page, inherited) - indent('w:start', 'w:left') - indent('w:end', 'w:right')
+    available = container_width(p, page_width, inherited) - indent('w:start', 'w:left') - indent('w:end', 'w:right')
+    # 行内图片不能跨页。除段前段后外，给文字基线留一个字号，表格另留一行表头。
+    spacing = child(ppr, 'w:spacing') or inherited(style_id, 'w:pPr', 'w:spacing')
+    vertical = page_height - (number(spacing, 'w:before') + number(spacing, 'w:after')) / 20 - em
+    if p.parentNode.tagName == 'w:tc':
+        vertical -= 2 * em
     first = max(0, indent('w:firstLine'))
     # 独立图片沿用正文或紧凑段落时会多缩进两字符，不能把这个缩进叠加到满宽图片上。
     if (first and child(ppr, 'w:numPr') is None
@@ -321,20 +326,24 @@ def fit_images(p, inlines, page, style_id, inherited):
             if not inline.hasAttribute(attr):
                 inline.setAttribute(attr, '0')
             limit -= int(inline.getAttribute(attr))
+        max_height = int(vertical * 12700) - int(number(inline, 'distT') + number(inline, 'distB'))
         if limit <= 0:
             raise LayoutError('图片可用宽度不足，请检查段落缩进或表格列宽')
+        if max_height <= 0:
+            raise LayoutError('图片可用高度不足，请检查页面高度或段落间距')
         extent = child(inline, 'wp:extent')
         cx, cy = number(extent, 'cx'), number(extent, 'cy')
-        if cx <= limit or cy <= 0:
+        if cx <= 0 or cy <= 0 or (cx <= limit and cy <= max_height):
             continue
-        height = max(1, round(cy * limit / cx))
+        scale = min(limit / cx, max_height / cy)
+        width, height = max(1, round(cx * scale)), max(1, round(cy * scale))
         # Word 和 LibreOffice 都应看到相同的外框和图片本身尺寸。
         picture = inline.getElementsByTagName('pic:pic')[0]
         transform = child(child(picture, 'pic:spPr'), 'a:xfrm')
         for size in (extent, child(transform, 'a:ext')):
             if size is None:
                 continue
-            size.setAttribute('cx', str(limit))
+            size.setAttribute('cx', str(width))
             size.setAttribute('cy', str(height))
 
 
@@ -363,7 +372,7 @@ def layout_equations(xml, styles_xml, page_width=415.6, page_height=697.9):
         style_id = style.getAttribute('w:val') if style else ''
         pictures = [n for n in p.getElementsByTagName('wp:inline') if n.getElementsByTagName('pic:pic')]
         if pictures:
-            fit_images(p, pictures, widths[p], style_id or 'Normal', inherited)
+            fit_images(p, pictures, widths[p], heights[p], style_id or 'Normal', inherited)
         if style_id not in ('EquationNumbered', 'EquationPara'):
             continue
         displays = children(p, 'm:oMathPara')

@@ -38,20 +38,25 @@ def cjk(t):
     return ''.join(c for c in t if '\u4e00' <= c <= '\u9fff')
 
 
-def missing_anchors(parts, template):
+def check_anchors(parts, template, issues):
     """汇总正文、脚注和模板保留部分的书签。外部链接的片段不指向本文档。"""
     rel = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
-    names, targets = set(), set()
+    names, targets = Counter(), set()
     documents = list(parts.values())
     if template:
         with zipfile.ZipFile(template) as z:
             documents.append(z.read('word/document.xml'))
     for xml in documents:
         root = ET.fromstring(xml)
-        names.update(b.get(W + 'name') for b in root.iter(W + 'bookmarkStart'))
+        names.update(b.get(W + 'name') for b in root.iter(W + 'bookmarkStart') if b.get(W + 'name'))
         targets.update(link.get(W + 'anchor') for link in root.iter(W + 'hyperlink')
                        if not link.get(rel) and link.get(W + 'anchor'))
-    return sorted(targets - names - {'_top'})
+    missing = sorted(targets - names.keys() - {'_top'})
+    duplicate = sorted(name for name, count in names.items() if count > 1)
+    if missing:
+        issues.append('文内链接找不到书签: %s' % '、'.join(missing[:5]))
+    if duplicate:
+        issues.append('书签名称重复，请使用不同的标识: %s' % '、'.join(duplicate[:5]))
 
 
 def check_images(archive, parts, expected, fail):
@@ -179,9 +184,7 @@ def main():
     # 跨行间公式的链接可能拆成多段，只检查是否少于原稿。
     if len(re.findall(r'<w:hyperlink\b', s)) < source['links']:
         fail.append('正文超链接缺失')
-    missing = missing_anchors(parts, a.template)
-    if missing:
-        (fail if a.strict else warn).append('文内链接找不到书签: %s' % '、'.join(missing[:5]))
+    check_anchors(parts, a.template, fail if a.strict else warn)
     if len(re.findall(r'<w:(?:footnote|endnote)Reference\b', s)) != source['notes']:
         fail.append('脚注引用数量与原稿不符')
     x, y = cjk(source['text']), cjk(actual_text)

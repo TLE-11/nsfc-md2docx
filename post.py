@@ -573,6 +573,61 @@ def fix_note_images(archive, changed):
         changed[name] = notes.toxml(encoding='utf-8')
 
 
+def fix_picture_links(archive, changed):
+    """LibreOffice 导出 PDF 时只从图片的 wp:docPr 读取点击目标。"""
+    for part in ('document', 'footnotes', 'endnotes'):
+        name = 'word/%s.xml' % part
+        xml = changed.get(name, b'')
+        if b'<w:hyperlink' not in xml or b'<w:drawing' not in xml:
+            continue
+        doc = minidom.parseString(xml)
+        links = [n for n in doc.getElementsByTagName('w:hyperlink') if n.getElementsByTagName('wp:docPr')]
+        if not links:
+            continue
+        relname = 'word/_rels/%s.xml.rels' % part
+        rels = minidom.parseString(changed.get(relname) or archive.read(relname))
+        used = {r.getAttribute('Id') for r in rels.getElementsByTagName('Relationship')}
+        anchors = {}
+        for link in links:
+            rid = link.getAttribute('r:id')
+            anchor = link.getAttribute('w:anchor')
+            # 外部链接复用本部件的关系。文内书签在 w:hyperlink 上只有名称，
+            # DrawingML 的点击目标则需要关系 ID。
+            if not rid and anchor:
+                if anchor not in anchors:
+                    rid = 'imgLink%d' % (len(anchors) + 1)
+                    while rid in used:
+                        rid += '_'
+                    used.add(rid)
+                    anchors[anchor] = rid
+                    rel = rels.documentElement.appendChild(rels.createElement('Relationship'))
+                    rel.setAttribute('Id', rid)
+                    rel.setAttribute('Type', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink')
+                    rel.setAttribute('Target', '#' + anchor)
+                    rel.setAttribute('TargetMode', 'External')
+                rid = anchors[anchor]
+            if not rid:
+                continue
+            for props in link.getElementsByTagName('wp:docPr'):
+                if not props.getElementsByTagName('a:hlinkClick'):
+                    click = props.insertBefore(doc.createElement('a:hlinkClick'), props.firstChild)
+                    click.setAttribute('r:id', rid)
+            # 否则同一链接里的文字也会失去可点击区域。保留 Word 原有链接与内容顺序。
+            if link.getElementsByTagName('w:t'):
+                group = None
+                for run in list(link.childNodes):
+                    picture = run.nodeType == run.ELEMENT_NODE and run.getElementsByTagName('w:drawing')
+                    if group is None or picture:
+                        group = link.parentNode.insertBefore(link.cloneNode(False), link)
+                    group.appendChild(run)
+                    if picture:
+                        group = None
+                link.parentNode.removeChild(link)
+        changed[name] = doc.toxml(encoding='utf-8')
+        if anchors:
+            changed[relname] = rels.toxml(encoding='utf-8')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('src')
@@ -617,6 +672,7 @@ def main():
                 wrapped += count
                 changed[name] = xml.encode('utf-8')
             fix_note_images(zin, changed)
+            fix_picture_links(zin, changed)
             changed['word/styles.xml'] = styles.encode('utf-8')
         except LayoutError as error:
             sys.exit('[post] 排版失败: %s' % error)
