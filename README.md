@@ -83,7 +83,7 @@ python3 md2docx.py proposal.md --fonts macos --pdf       # render a PDF preview 
 | `--number-style plain\|chapter` | `(1)(2)…` or `(2-1)(3-1)…`. Default `plain` |
 | `--fonts windows\|macos` | Font preset for the style template. Default `windows` (SimSun/SimHei/KaiTi, for submission); `macos` uses Songti SC etc. for local preview |
 | `--assets DIR…` | Directories searched for image attachments (e.g. an Obsidian vault) |
-| `--reference FILE` | Use your own reference.docx, skip auto-generation |
+| `--reference FILE` | Use a custom DOCX template. Missing equation styles are added to the output only. |
 | `--pdf` | Additionally render a PDF via LibreOffice for visual inspection |
 | `--keep-temp` | Keep intermediate files for troubleshooting |
 
@@ -133,6 +133,11 @@ sudo apt install python3 pandoc
 
 The optional `--pdf` preview needs LibreOffice. Developed against pandoc 3.11.
 
+Output paths must be distinct from the source and the template. For `proposal.md`
+and a template named `proposal.docx` in the same directory, use `-o proposal-final.docx`.
+Existing styles are preserved. Incompatible style types or a conflicting `MathSource`
+name in LaTeX mode stop conversion before the output is replaced.
+
 ## Pipeline
 
 ```
@@ -140,6 +145,11 @@ md ──pre.py──> normalized md ──pandoc──> step1.docx ──post.p
 ```
 
 ### Problems pre.py solves
+
+Inline math accepts `$...$` and `\(...\)`. Display math accepts `$$...$$`, `\[...\]`
+and `\begin{equation}...\end{equation}` (including `equation*`). The `--number`
+option controls numbering. Commands such as `\cite{...}` and `\textbf{...}` in prose
+remain literal text. They do not generate a bibliography or apply LaTeX formatting.
 
 | Problem | What actually happens without it |
 |---|---|
@@ -178,8 +188,9 @@ bookmarks, so pressing F9 in Word renumbers everything consistently.
 
 **Renumbering would scramble existing references**, so pre.py builds an
 `old \tag → new number` map and rewrites the `式（n）` references in the body text.
-References that match no `\tag` are left untouched and **reported as warnings** —
-no guessing, because the source document may genuinely contain dangling references.
+Lists such as `式（7）、（8）和（9）` and ranges such as `式（7）至（9）` are supported.
+Missing or duplicate tags leave that reference unchanged and trigger a warning.
+The rule skips common non-references such as `方式（1）`. Review ambiguous wording manually.
 
 ### verify.py — post-conversion checks (run automatically; non-zero exit on failure)
 
@@ -197,7 +208,7 @@ Checks:
 - **character-by-character comparison of visible CJK text** (parsed from the
   Pandoc document tree, with footnotes expanded in reading order; code, math and
   link destinations excluded) — catches swallowed paragraphs
-- image counts and REF targets, counts and cached values against prepared input
+- image counts, missing Obsidian image names and occurrences, and REF targets, counts and cached values
 - equation-number continuity; `\tag` count matches the number of numbered equations
 - no leftover internal markers, no leaked Markdown syntax, no unprocessed alignment markers; literal `\&` characters are preserved
 - OOXML structure: table cells must contain a paragraph; adjacent tables must not
@@ -335,8 +346,8 @@ an additional requirement for ordinary conversion):
 python3 example/test_layout.py --output-dir /tmp/nsfc-layout
 ```
 
-It renders ten scenarios, checks horizontal and vertical PDF bounds, equation
-terms, pagination, text following boxed formulas, links and numbering, and verifies rejection of an
+It renders 14 documents, checks horizontal and vertical PDF bounds, equation
+terms, pagination, text following boxed formulas, links, numbering and list order, and verifies rejection of an
 oversized 200-term equation. DOCX/PDF outputs are retained for visual inspection.
 
 DOCX output is replaced only after validation succeeds. PDF previews are exported
@@ -361,8 +372,8 @@ in isolation; failed exports preserve an existing PDF and report that it was not
 - `--number-style chapter` uses static number text; F9 does not renumber it in
   Word (`plain` uses SEQ fields and does). Chapter-style numbers like "2-1" would
   require stacking STYLEREF, which is worse for compatibility and readability.
-- Images that can't be found become a loud red/yellow placeholder for manual
-  backfill; `--assets` directories enable automatic resolution.
+- Each missing Obsidian embed (`![[plot.png]]`) produces a highlighted placeholder.
+  A missing standard Markdown image (`![](plot.png)`) fails the image count check.
 
 ## Not yet programmatically verified
 

@@ -1,11 +1,9 @@
 """用 Pandoc 的文档结构提取可见正文，避免把链接地址、代码或注释当成正文。"""
-import json
 import re
-import subprocess
 from xml.etree import ElementTree as ET
 
 import pre
-from md2docx import PANDOC_FROM, which_pandoc
+from md2docx import parse_markdown
 
 W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
 M = '{http://schemas.openxmlformats.org/officeDocument/2006/math}'
@@ -21,10 +19,6 @@ def markdown_model(text):
         model['wiki_images'] += 1
         return ''
     text = pre.map_noncode(text, lambda s: re.sub(r'!\[\[[^\]]*\]\]', skip_wiki_image, s))
-    result = subprocess.run([which_pandoc(), '--from', PANDOC_FROM, '--to', 'json'],
-                            input=text, encoding='utf-8', capture_output=True)
-    if result.returncode:
-        raise ValueError('源文档解析失败: ' + result.stderr.strip())
 
     def visit(node):
         if isinstance(node, list):
@@ -49,7 +43,7 @@ def markdown_model(text):
             return visit(content[1])
         return visit(content)
 
-    model['text'] = visit(json.loads(result.stdout)['blocks'])
+    model['text'] = visit(parse_markdown(text)['blocks'])
     return model
 
 

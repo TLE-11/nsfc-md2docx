@@ -30,8 +30,15 @@ def _console_safe():
 
 # ---------------------------------------------------------------- 数学区域切分
 
-MATH_BLOCK = re.compile(r'(?<!\\)\$\$(.+?)(?<!\\)\$\$', re.S)
-MATH_INLINE = re.compile(r'(?<![\$\\])\$(?!\$)((?:[^\$\n]|\\\$)+?)(?<!\\)\$(?!\$)')
+# 一次扫描所有定界符，避免先替换一种语法时改写另一种公式内部的内容。
+MATH = re.compile(
+    r'(?<!\\)\$\$(?P<display>.+?)(?<!\\)\$\$'
+    r'|(?<![\$\\])\$(?!\$)(?P<inline>(?:[^\$\n]|\\\$)+?)(?<!\\)\$(?!\$)'
+    r'|(?<!\\)\\\[(?P<bracket>.+?)(?<!\\)\\\]'
+    r'|(?<!\\)\\\((?P<paren>.+?)(?<!\\)\\\)'
+    r'|(?<!\\)\\begin\{(?P<env>equation\*?)\}(?P<equation>.+?)\\end\{(?P=env)\}',
+    re.S)
+DISPLAY_DELIMITER = re.compile(r'(?<!\\)(?:\$\$|\\[\[\]]|\\(?:begin|end)\{equation\*?\})')
 
 # 代码区域：围栏代码块 + 行内代码。必须先摘出来，否则文档里只要出现讨论 $ 或 $$
 # 的代码段（技术文档里很常见），就会被当成公式定界符，导致后面所有公式配对错位。
@@ -77,10 +84,10 @@ def split_code(text):
         cursor, delimiters, j = offset, 0, span_index
         while j < len(spans) and spans[j][0] < end:
             start, stop = spans[j]
-            delimiters += len(re.findall(r'(?<!\\)\$\$', text[cursor:max(cursor, start)]))
+            delimiters += len(DISPLAY_DELIMITER.findall(text[cursor:max(cursor, start)]))
             cursor = min(end, max(cursor, stop))
             j += 1
-        delimiters += len(re.findall(r'(?<!\\)\$\$', text[cursor:end]))
+        delimiters += len(DISPLAY_DELIMITER.findall(text[cursor:end]))
         if delimiters % 2:
             in_math = not in_math
         blank = empty
@@ -135,12 +142,20 @@ def iter_noncode_lines(text):
 
 
 def map_math(text, fn_block, fn_inline):
-    """分别对块公式与行内公式套用函数，不触碰正文，也不触碰代码区域。"""
+    """规整各类公式，跳过代码和注释。"""
     def on_plain(seg, offset):
         out, pos = [], 0
-        for m in MATH_BLOCK.finditer(seg):
-            out.append(MATH_INLINE.sub(lambda i: fn_inline(i.group(1)), seg[pos:m.start()]))
-            body = m.group(1)
+        for m in MATH.finditer(seg):
+            out.append(seg[pos:m.start()])
+            pos = m.end()
+            if m.group('inline') or m.group('paren'):
+                out.append(fn_inline(m.group('inline') or compact_math(m.group('paren'))))
+                # Pandoc 会把紧跟数字的结束 $ 当作普通文本。实体解码后仍是原数字。
+                if m.group('paren') and pos < len(seg) and seg[pos].isdigit():
+                    out.append('&#%d;' % ord(seg[pos]))
+                    pos += 1
+                continue
+            body = m.group('display') or m.group('bracket') or m.group('equation')
             start = offset + m.start()
             prefix = text[text.rfind('\n', 0, start) + 1:start]
             quote = re.match(r'^(?:[ \t]*>[ \t]?)+', prefix)
@@ -152,8 +167,7 @@ def map_math(text, fn_block, fn_inline):
                         lines[i] = re.sub(r'^[ \t]*>[ \t]?', '', lines[i], count=1)
                 body = '\n'.join(lines)
             out.append(fn_block(body))
-            pos = m.end()
-        out.append(MATH_INLINE.sub(lambda i: fn_inline(i.group(1)), seg[pos:]))
+        out.append(seg[pos:])
         return ''.join(out)
 
     out, offset = [], 0
@@ -320,7 +334,8 @@ def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
             # 裸写会被 markdown 从空格处截断或把 \ 当转义符，<> 内一律按字面解析
             return '![](<%s>)' % path
         stats['img_missing'].append(name)
-        return '⟦MISSINGIMG:%s⟧' % name
+        # 纯 ASCII 令牌避免文件名被 Markdown 格式化，或在中西文交界处拆成多个 run。
+        return '⟦MISSINGIMGX:%s⟧' % name.encode('utf-8').hex()
 
     text = map_noncode(text, lambda s: re.sub(r'!\[\[([^\]]+)\]\]', on_wikiimg, s))
 
@@ -337,6 +352,11 @@ def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
         if in_code:
             fixed.append(ln)
             continue
+        # Pandoc 把 OMML 公式拆成独立段。列表项以公式开头时先用一段临时
+        # 文字承接真实的列表编号和层级，post.py 再将其移到公式段。
+        if not latex_mode and '⟦EQ:' in ln:
+            ln = re.sub(r'^((?:[ \t]*>)*[ \t]*(?:[-+*]|(?:\d+|[A-Za-z#])[.)]|\(\d+\))[ \t]+)(?=\$\$)',
+                        r'\1⟦LISTEQ⟧', ln)
         # simple_tables/multiline_tables 已在入口禁用，保留 --- 的标题语义。
         h = re.match(r'^(#{1,6})\s+(.*)$', ln)
         if not h:
@@ -369,9 +389,18 @@ def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
 
 EQ_MARK = re.compile(r'⟦EQ:([^⟧]*)⟧')
 H1_NUM = re.compile(r'^#\s+(\d+)')
-# 正文里的公式引用：式（6）/ 式(6) / 式 (6)，也支持"由式（6）—（8）"这类区间的端点
-REF_NUMBER = r'[（(]\s*(\d+)\s*[)）]'
-REF_RE = re.compile(r'式\s*' + REF_NUMBER + r'(?:\s*[—–－\-至~～]\s*' + REF_NUMBER + r')*')
+# 允许段内软换行，但不能跨空行把下一段的「（1）」接到上一段。
+REF_SPACE = r'[^\S\n]*(?:\n[^\S\n]*)?'
+REF_NUMBER = r'[（(]' + REF_SPACE + r'(\d+)' + REF_SPACE + r'[)）]'
+REF_RE = re.compile(
+    # 先跳过数学、内部标记和链接目标。脚注定义「[^1]: ...」仍属于正文。
+    r'(?P<literal>(?s:' + MATH.pattern + ')'
+    + r'|⟦[^⟧]*⟧|\]\((?:[^()\n]|\([^()\n]*\))*\)|<https?://[^>\n]+>'
+      r'|^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*\S+)'
+    # 保留「式」「公式」「等式」等引用，排除「方式」「模式」「形式」等普通用词。
+    + r'|(?<![方模形样格范款仪])式' + REF_SPACE + REF_NUMBER
+    + r'(?:' + REF_SPACE + r'[—–－\-至~～、，,和及与或]' + REF_SPACE + REF_NUMBER + r')*',
+    re.M)
 
 
 def assign_numbers(text, stats, number='all', style='plain'):
@@ -414,7 +443,9 @@ def assign_numbers(text, stats, number='all', style='plain'):
             if origtag:
                 if origtag in tag2num:
                     stats['dup_tags'].append(origtag)
-                tag2num[origtag] = (num, bmk)
+                    tag2num[origtag] = None  # 无法唯一定位，不能默认指向最后一个公式
+                else:
+                    tag2num[origtag] = (num, bmk)
             return '⟦EQNO:%s\\|%s\\|%d⟧' % (num, bmk, seq_global)
 
         out_lines.append(EQ_MARK.sub(on_mark, ln))
@@ -425,9 +456,14 @@ def assign_numbers(text, stats, number='all', style='plain'):
     # 正文交叉引用回改。只改能对上原 \tag 的，改不上的原样留下并报告，
     # 避免把作者本来就悬空的引用（比如某节公式在源文件里整节缺失）改错。
     def on_ref(m):
+        if m.group('literal'):
+            return m.group(0)
+
         def replace_number(part):
             old = part.group(1)
             if old in tag2num:
+                if tag2num[old] is None:
+                    return part.group(0)
                 num, bmk = tag2num[old]
                 stats['ref_remapped'] += 1
                 return '⟦EQREF:%s\\|%s⟧' % (bmk, num)
@@ -484,7 +520,7 @@ def main():
         print('[pre] 注意：%d 处引用对不上任何原有 \\tag，已原样保留（源文件本身可能悬空）：%s'
               % (len(stats['ref_unresolved']), '、'.join(stats['ref_unresolved'])))
     if stats['dup_tags']:
-        print('[pre] 注意：源文件里重复的 \\tag 号 %s' % '、'.join(stats['dup_tags']))
+        print('[pre] 注意：源文件里重复的 \\tag 号 %s，相应引用保留原文' % '、'.join(stats['dup_tags']))
     print('[pre] 图片解析成功 %d 张，缺失 %d 张 %s'
           % (stats['img_found'], len(stats['img_missing']), stats['img_missing'] or ''))
     if stats['assets_bad']:

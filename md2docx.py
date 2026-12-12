@@ -17,7 +17,9 @@
   --keep-temp              保留中间文件，便于排查
 """
 import argparse
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -63,10 +65,54 @@ def which_soffice():
     return None
 
 
-def run(cmd, label):
-    r = subprocess.run(cmd)
+def parse_markdown(text):
+    """让 Pandoc 先展开数学宏，再保留 DOCX 写出时会被丢弃的正文。"""
+    def keep_text(node):
+        if node.get('t') not in ('RawInline', 'RawBlock'):
+            return node
+        fmt, value = node['c']
+        if fmt in ('tex', 'latex'):
+            # 宏定义本身不属于正文。禁用 raw_tex 会连带禁用公式中的宏展开。
+            if re.match(r'\\(?:(?:re)?newcommand|providecommand|def|DeclareMathOperator)\b', value):
+                return node
+        elif fmt == 'html':
+            # 例如 x<y 且 y>0 的中间部分会被误读为 HTML。保留注释和真实标签的原语义。
+            if not re.fullmatch(r'<[A-Za-z][\w.]*(?:\s+(?:and|or)\s+|\s*(?:且|或|和|并且)\s*)[\w.]+>', value):
+                return node
+        else:
+            return node
+        literal = {'t': 'Str', 'c': value}
+        return literal if node['t'] == 'RawInline' else {'t': 'Para', 'c': [literal]}
+
+    result = subprocess.run([which_pandoc(), '--from', PANDOC_FROM, '--to', 'json'],
+                            input=text.encode('utf-8'), stdout=subprocess.PIPE)
+    if result.returncode:
+        sys.exit('[pipe] pandoc 解析 Markdown 失败（退出码 %d）' % result.returncode)
+    return json.loads(result.stdout, object_hook=keep_text)
+
+
+def run(cmd, label, data=None):
+    r = subprocess.run(cmd, input=data)
     if r.returncode != 0:
         sys.exit('[pipe] %s 失败（退出码 %d）' % (label, r.returncode))
+
+
+def check_output_paths(src, ref, out, pdf):
+    """在写入前检查所有输出，兼顾相对路径、软链接和已有文件的硬链接。"""
+    protected = {'输入文件': Path(src), '样式模板': Path(ref)}
+    outputs = {'DOCX': Path(out)}
+    if pdf:
+        # 不区分大小写的文件系统上，尚未创建的 .PDF 和 .pdf 也会相互覆盖。
+        if Path(out).suffix.casefold() == '.pdf':
+            sys.exit('[pipe] 路径冲突，DOCX 与 PDF 输出同名，请用 -o 指定 .docx 文件')
+        outputs['PDF'] = Path(out).with_suffix('.pdf')
+    for kind, target in outputs.items():
+        for label, path in protected.items():
+            if (target.resolve() == path.resolve()
+                    or (target.exists() and path.exists() and target.samefile(path))):
+                sys.exit('[pipe] 路径冲突，%s 输出与%s相同，请用 -o 另选输出文件：%s'
+                         % (kind, label, target))
+        protected[kind] = target
 
 
 def export_pdf(soffice, docx):
@@ -113,6 +159,8 @@ def main():
     if not os.path.exists(a.src):
         sys.exit('找不到输入文件: %s' % a.src)
     out = a.out or (os.path.splitext(a.src)[0] + '.docx')
+    ref = a.reference or os.path.join(HERE, 'reference-v2-%s.docx' % a.fonts)
+    check_output_paths(a.src, ref, out, a.pdf)
     # -o 指向不存在的目录时自动创建，否则要到 post.py 落盘才报一串 traceback
     out_dir = os.path.dirname(os.path.abspath(out))
     if not os.path.isdir(out_dir):
@@ -120,16 +168,10 @@ def main():
     pandoc = which_pandoc()
     py = sys.executable
 
-    # ---- 样式模板 ----
-    ref = a.reference
-    if not ref:
-        # v2：编号公式改为保留 oMathPara（display 规格），EquationNumbered
-        # 样式去掉了 center 制表位。文件名带版本，老模板不混用、自动重新生成
-        ref = os.path.join(HERE, 'reference-v2-%s.docx' % a.fonts)
-        if not os.path.exists(ref):
-            print('[pipe] 生成样式模板（字体档位: %s）' % a.fonts)
-            run([py, os.path.join(HERE, 'make_reference.py'), ref,
-                 '--font-profile', a.fonts], 'make_reference')
+    if not a.reference and not os.path.exists(ref):
+        print('[pipe] 生成样式模板（字体档位: %s）' % a.fonts)
+        run([py, os.path.join(HERE, 'make_reference.py'), ref,
+             '--font-profile', a.fonts], 'make_reference')
 
     tmp = tempfile.mkdtemp(prefix='md2docx_')
     # 与目标同一文件系统；所有验证通过后才替换成品。
@@ -152,15 +194,17 @@ def main():
 
         print('[pipe] 2/4 pandoc 转换')
         rp = [os.path.dirname(os.path.abspath(a.src))] + list(a.assets)
-        run([pandoc, pre_md, '--from', PANDOC_FROM, '--to', 'docx',
+        document = parse_markdown(Path(pre_md).read_text(encoding='utf-8'))
+        run([pandoc, '--from', 'json', '--to', 'docx',
              '--reference-doc', ref, '--resource-path', os.pathsep.join(rp),
-             '-o', step1], 'pandoc')
+             '-o', step1], 'pandoc', json.dumps(document, ensure_ascii=False).encode('utf-8'))
         if not os.path.exists(step1):
             sys.exit('[pipe] pandoc 没有产出文件')
 
         print('[pipe] 3/4 后处理')
         run([py, os.path.join(HERE, 'post.py'), step1, candidate,
-             '--math-json', math_json, '--number-style', a.number_style], 'post.py')
+             '--math-json', math_json, '--number-style', a.number_style,
+             '--font-profile', a.fonts], 'post.py')
 
         print('[pipe] 4/4 校验')
         r = subprocess.run([py, os.path.join(HERE, 'verify.py'), a.src, candidate,

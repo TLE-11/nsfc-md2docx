@@ -63,6 +63,168 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(math.count('R&D'), 3)
         self.assertEqual(len(tree.findall('.//m:aln', NS)), 2)
 
+    def test_tex_delimiters_and_prose(self):
+        text = (r'当 x<y 且 y>0 时，计算 \(\alpha + \beta\)，见式（8）。' '\n\n'
+                r'\[\frac{a+b}{c}\]' '\n\n'
+                '\\begin{equation}\n    R=x+1 \\tag{8}\n\\end{equation}\n\n'
+                r'实验设备为 \textbf{高性能计算集群}，见 \cite{Li2026}。' '\n\n'
+                r'代码 `\[z\]`，普通公式 $x<y$。<!-- \[ignored\] -->')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                tree, _, _ = self.convert('tex_delimiters', mode, text=text)
+                visible = ''.join(tree.itertext())
+                self.assertIn('当 x<y 且 y>0 时', visible)
+                self.assertIn('见式（2）', visible)
+                self.assertIn(r'\textbf{高性能计算集群}，见 \cite{Li2026}', visible)
+                self.assertIn(r'\[z\]', visible)
+                self.assertNotIn('ignored', visible)
+                if mode == 'omml':
+                    formulas = tree.findall('.//m:oMath', NS)
+                    self.assertEqual([''.join(e.itertext()) for e in formulas],
+                                     ['α+β', 'a+bc', 'R=x+1', 'x<y'])
+                    self.assertIsNotNone(formulas[1].find('.//m:f', NS))
+                else:
+                    for value in (r'$\alpha + \beta$', r'$$\frac{a+b}{c}$$', '$$R=x+1$$', '$x<y$'):
+                        self.assertIn(value, visible)
+
+    def test_macros_and_adjacent_parenthesized_math(self):
+        text = (r'\newcommand{\R}{\mathbb{R}}' '\n\n'
+                r'当 x<y且y>0，设 \(x\)2 个，\(y\)\(z\)，且 $x\in\R$。')
+        tree, _, _ = self.convert('macros_and_parens', text=text)
+        self.assertIn('当 x<y且y>0，设 x2 个，yz，且 x∈R。', ''.join(tree.itertext()))
+        self.assertEqual(len(tree.findall('.//m:oMath', NS)), 4)
+        self.assertNotIn('newcommand', ''.join(tree.itertext()))
+
+    def test_missing_pictures_after_display_and_in_groups(self):
+        text = ('内文 $$x=1$$ 见 ![[甲.png]] 末尾。\n\n'
+                '![[a.png]] ![[b.png]] ![[a.png]]\n\n'
+                '$$y=2$$![[丙 & A--B（图）.png]]\n')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                tree, _, log = self.convert('missing_pictures', mode, text=text)
+                visible = ''.join(tree.itertext())
+                self.assertIn('见 ［待插入图片：甲.png］ 末尾。', visible)
+                self.assertEqual(re.findall(r'［待插入图片：([^］]+)］', visible),
+                                 ['甲.png', 'a.png', 'b.png', 'a.png', '丙 & A--B（图）.png'])
+                self.assertEqual(len(tree.findall('.//w:highlight', NS)), 5)
+                self.assertIn('缺图占位 5 处', log)
+
+    def test_verifier_checks_each_missing_filename(self):
+        src = self.work / 'missing_names.md'
+        _, parts, _ = self.convert(src.stem, text='![[a.png]] ![[b.png]]')
+        prepared = src.with_suffix('.pre.md')
+        subprocess.run([sys.executable, str(self.repo / 'pre.py'), str(src), str(prepared)],
+                       check=True, capture_output=True)
+        damaged = src.with_suffix('.docx')
+        with zipfile.ZipFile(damaged, 'w') as z:
+            for part, data in parts.items():
+                if part == 'word/document.xml':
+                    data = data.replace(b'b.png', b'a.png')
+                z.writestr(part, data)
+        result = subprocess.run([sys.executable, str(self.repo / 'verify.py'), str(src),
+                                 str(damaged), '--prepared-md', str(prepared)],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('缺图占位', result.stdout)
+
+    def test_list_items_with_equations_keep_one_number_each(self):
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                tree, _, _ = self.convert('list_items', mode, text=(
+                    '1. $$x=1$$\n2. $$y=2$$\n3. 结论。\n4. 前文 $$z=3$$ 后文。\n'))
+                # Pandoc 还会为续行分配一个无序号的 numId。以普通列表项为对照。
+                items = {''.join(p.itertext()).strip(): n.get(W + 'val')
+                         for p in tree.findall('.//w:p', NS)
+                         for n in p.findall('w:pPr/w:numPr/w:numId', NS)}
+                labels = [t for t in items if items[t] == items['结论。']]
+                self.assertEqual([t.strip('$')[:3] for t in labels], ['x=1', 'y=2', '结论。', '前文'])
+
+    def test_reference_lists_and_non_references(self):
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                tree, _, log = self.convert('reference_list', mode, text=(
+                    '采用以下两种方式（1）仿真，（2）实测。模式（7）和形式（8）。\n\n'
+                    '由式（7）、（8）和（9）得出结论，另见公式(1)及（99）。\n\n'
+                    '$$x=1 \\tag{7}$$\n\n$$x=2 \\tag{1}$$\n\n'
+                    '$$x=3 \\tag{8}$$\n\n$$x=4 \\tag{9}$$\n'))
+                text = ''.join(tree.itertext())
+                self.assertIn('采用以下两种方式（1）仿真，（2）实测。模式（7）和形式（8）。', text)
+                self.assertIn('由式（1）、（3）和（4）得出结论，另见公式（2）及（99）。', text)
+                self.assertIn('式（99）', log)
+                refs = [f.get(W + 'instr').split()[1] for f in tree.findall('.//w:fldSimple', NS)
+                        if ' REF ' in f.get(W + 'instr', '')]
+                self.assertEqual(refs, ['eq_1', 'eq_3', 'eq_4', 'eq_2'])
+
+    def test_reference_literals_and_ambiguous_tags(self):
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                tree, parts, log = self.convert('reference_literals', mode, text=(
+                    r'代码 `式（7）`、$\text{式（7）}$ 和 [链接](https://example.com/式（7）)。'
+                    '\n\n见式（6）及（7）。\n\n'
+                    '$$a \\tag{6}$$\n\n$$b \\tag{6}$$\n\n$$c \\tag{7}$$\n'))
+                self.assertIn('见式（6）及（3）。', ''.join(tree.itertext()))
+                self.assertIn('重复', log)
+                rels = ET.fromstring(parts['word/_rels/document.xml.rels'])
+                self.assertTrue(any(e.get('Target') == 'https://example.com/式（7）' for e in rels))
+                self.assertEqual(''.join(tree.itertext()).count('式（7）'), 2)
+
+    def test_output_cannot_replace_source_or_reference(self):
+        src = self.work / '申请书.md'
+        ref = src.with_suffix('.docx')
+        original = '正文。'.encode('utf-8')
+        template = subprocess.check_output(['pandoc', '--print-default-data-file', 'reference.docx'])
+        for args in (['-o', str(self.repo / '..' / src.name)], ['--reference', str(ref)],
+                     ['--pdf', '-o', str(self.work / 'same.PDF')]):
+            with self.subTest(args=args):
+                src.write_bytes(original)
+                ref.write_bytes(template)
+                result = subprocess.run([sys.executable, str(self.repo / 'md2docx.py'), str(src), *args],
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('路径冲突', result.stderr)
+                self.assertEqual(src.read_bytes(), original)
+                self.assertEqual(ref.read_bytes(), template)
+                self.assertFalse((self.work / 'same.PDF').exists())
+
+    def test_custom_reference_preserves_styles_and_supplies_missing_ones(self):
+        ref = self.work / 'custom.docx'
+        original = subprocess.check_output(['pandoc', '--print-default-data-file', 'reference.docx'])
+        ref.write_bytes(original)
+        _, parts, _ = self.convert('custom', text='$$x=1$$', reference=ref)
+        self.assertEqual(ref.read_bytes(), original)
+        styles = ET.fromstring(parts['word/styles.xml'])
+        numbered = styles.find('./w:style[@w:styleId="EquationNumbered"]', NS)
+        self.assertIsNotNone(numbered)
+        self.assertEqual(numbered.get(W + 'type'), 'paragraph')
+        # 模板已有的自定义样式保留，另两种用到的样式按需补齐。
+        with zipfile.ZipFile(ref, 'w') as z:
+            for key, data in parts.items():
+                if key == 'word/styles.xml':
+                    data = data.replace(b'w:val="Equation Numbered"', b'w:val="My Equation"')
+                z.writestr(key, data)
+        original = ref.read_bytes()
+        _, parts, _ = self.convert('custom', 'latex', text='$$x=1 \\tag{1}$$\n\n$$y=2$$',
+                                   number='tag', reference=ref)
+        self.assertEqual(ref.read_bytes(), original)
+        styles = ET.fromstring(parts['word/styles.xml'])
+        for sid, name, kind in [('EquationNumbered', 'My Equation', 'paragraph'),
+                                ('EquationPara', 'Equation Para', 'paragraph'),
+                                ('MathSource', 'MathSource', 'character')]:
+            matches = styles.findall('./w:style[@w:styleId="%s"]' % sid, NS)
+            self.assertEqual(len(matches), 1, sid)
+            self.assertEqual(matches[0].get(W + 'type'), kind)
+            self.assertEqual(matches[0].find('w:name', NS).get(W + 'val'), name)
+        # VBA 按名称查找 MathSource，不能接受同 ID 但名称不同的字符样式。
+        with zipfile.ZipFile(ref, 'w') as z:
+            for key, data in parts.items():
+                if key == 'word/styles.xml':
+                    data = data.replace(b'w:val="MathSource"', b'w:val="Other Name"')
+                z.writestr(key, data)
+        _, previous, log = self.convert('custom', 'latex', text='$x$', number='tag',
+                                        reference=ref, success=False)
+        self.assertIn('MathSource', log)
+        self.assertEqual(previous, parts)
+
     def test_range_reference_targets(self):
         for mode in ('omml', 'latex'):
             with self.subTest(mode=mode):

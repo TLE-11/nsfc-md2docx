@@ -110,8 +110,9 @@ def main():
 
     # ---- 3. 中文正文逐字比对 ----
     visible_text = docx_text(parts)
-    missing_images = len(re.findall(r'［待插入图片：[^］]*］', visible_text))
-    actual_text = re.sub(r'［待插入图片：[^］]*］', '', visible_text)
+    placeholder = re.compile(r'［待插入图片：([^］]*)］')
+    missing_images = placeholder.findall(visible_text)
+    actual_text = placeholder.sub('', visible_text)
     x, y = cjk(source['text']), cjk(actual_text)
     if x != y:
         import difflib
@@ -147,11 +148,14 @@ def main():
         fail.append('公式编号个数不符: --number %s 期望 %d 个 -> 实际 %d 个'
                     % (a.number, want, len(nums)))
     # 编号书签与 REF 引用必须一一对得上，否则 Word 里会显示「错误!未定义书签」
-    bmks = set(re.findall(r'<w:bookmarkStart w:id="\d+" w:name="(eq_\d+)"', s))
-    refs = set(re.findall(r'w:instr=" REF (eq_\d+) ', s))
+    names = re.findall(r'<w:bookmarkStart\b[^>]*\bw:name="(eq_\d+)"', s)
+    bmks = set(names)
+    refs = re.findall(r'w:instr=" REF (eq_\d+) ', s)
+    if len(bmks) != len(names):
+        fail.append('公式书签重名，请检查标题自定义标识是否与 eq_数字 冲突')
     if len(bmks) != len(nums):
         fail.append('编号书签 %d 个，编号 %d 个' % (len(bmks), len(nums)))
-    dangling = refs - bmks
+    dangling = set(refs) - bmks
     if dangling:
         fail.append('REF 域指向不存在的书签（Word 会显示"错误!未定义书签"）: %s'
                     % sorted(dangling)[:5])
@@ -181,10 +185,13 @@ def main():
         if literal_amps < source['ampersands']:
             fail.append('公式中的字面量 & 丢失: 源 %d -> 产出 %d'
                         % (source['ampersands'], literal_amps))
-    expected_images = source['images'] + max(0, source['wiki_images'] - missing_images)
+    expected_missing = missing_images
     if a.prepared_md:
         prepared = open(a.prepared_md, encoding='utf-8').read()
-        expected_images = markdown_model(prepared)['images']
+        expected_missing = [post.missing_name(m) for m in post.MISSING_IMAGE.finditer(prepared)]
+        if sorted(expected_missing) != sorted(missing_images):
+            fail.append('缺图占位的文件名或数量不符: 预期 %d 处 -> 产出 %d 处'
+                        % (len(expected_missing), len(missing_images)))
         expected_refs = re.findall(r'⟦EQREF:(eq_\d+)\\?\|([^⟧]+)⟧', prepared)
         actual_refs = []
         for value in parts.values():
@@ -196,6 +203,7 @@ def main():
                     actual_refs.append((match.group(1), ''.join(field.itertext())))
         if sorted(expected_refs) != sorted(actual_refs):
             fail.append('REF 引用目标、数量或缓存值与预处理结果不符')
+    expected_images = source['images'] + max(0, source['wiki_images'] - len(expected_missing))
     drawings = sum(len(ET.fromstring(value).findall(
         './/{http://schemas.openxmlformats.org/wordprocessingml/2006/main}drawing'))
         for value in parts.values())

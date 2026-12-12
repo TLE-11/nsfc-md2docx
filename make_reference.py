@@ -19,6 +19,7 @@ import sys
 import zipfile
 import os
 import tempfile
+from xml.etree import ElementTree as ET
 
 W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 
@@ -121,17 +122,6 @@ def patch_style(xml, style_id, cn, en, pt, align, ind, before, after, line, bold
     return xml[:m.start()] + head + body + tail + xml[m.end():], True
 
 
-def add_style(xml, style_id, name, based_on, body_inner, stype='paragraph'):
-    if 'w:styleId="%s"' % style_id in xml:
-        return xml
-    based = '<w:basedOn w:val="%s"/>' % based_on if based_on else ''
-    st = ('<w:style w:type="{st}" w:customStyle="1" w:styleId="{sid}">'
-          '<w:name w:val="{nm}"/>{based}<w:qFormat/>'
-          '{inner}</w:style>').format(st=stype, sid=style_id, nm=name,
-                                      based=based, inner=body_inner)
-    return xml.replace('</w:styles>', st + '</w:styles>')
-
-
 def patch_styles_xml(xml, spec, fonts):
     missing = []
     for sid, (role, en, pt, align, ind, before, after, line, bold) in spec.items():
@@ -139,29 +129,58 @@ def patch_styles_xml(xml, spec, fonts):
         xml, ok = patch_style(xml, sid, cn, en, pt, align, ind, before, after, line, bold)
         if not ok:
             missing.append(sid)
+    return add_equation_styles(xml, fonts), missing
+
+
+def add_equation_styles(xml, fonts, width=TEXT_WIDTH_TWIPS, used=None):
+    """默认模板包含整套样式。自定义模板只在成品中补缺，已有样式原样保留。"""
+    w = '{%s}' % W
+    existing = []
+    for style in ET.fromstring(xml).findall(w + 'style'):
+        name = style.find(w + 'name')
+        existing.append((style.get(w + 'styleId'), style.get(w + 'type'),
+                         name.get(w + 'val', '') if name is not None else ''))
+
+    def add(style_id, name, based_on, body_inner, stype='paragraph'):
+        nonlocal xml
+        if used is not None and style_id not in used:
+            return
+        matches = [(sid, kind, label) for sid, kind, label in existing
+                   if sid == style_id or label.casefold() == name.casefold()]
+        if matches:
+            sid, kind, label = matches[0]
+            if (len(matches) != 1 or sid != style_id or kind != stype
+                    or (style_id == MATHSRC_STYLE_ID and label != name)):
+                raise ValueError('模板样式冲突，请检查 %s 的类型（%s）、名称和标识' % (style_id, stype))
+            return
+        based = '<w:basedOn w:val="%s"/>' % based_on if based_on else ''
+        st = ('<w:style w:type="%s" w:customStyle="1" w:styleId="%s">'
+              '<w:name w:val="%s"/>%s<w:qFormat/>%s</w:style>'
+              % (stype, style_id, name, based, body_inner))
+        xml = xml.replace('</w:styles>', st + '</w:styles>')
+
     song = fonts['song']
     # 公式段落样式：居中、无首行缩进、单倍行距
-    xml = add_style(xml, EQ_STYLE_ID, 'Equation Para', 'Normal',
-                    ppr('center', 0, 6, 6, 1.0) + rpr(song, 'Cambria Math', 12, False))
-    xml = add_style(xml, EQNUM_STYLE_ID, 'Equation Number', 'Normal',
-                    ppr('right', 0, 6, 6, 1.0) + rpr(song, 'Times New Roman', 12, False))
+    add(EQ_STYLE_ID, 'Equation Para', 'Normal',
+        ppr('center', 0, 6, 6, 1.0) + rpr(song, 'Cambria Math', 12, False))
+    add(EQNUM_STYLE_ID, 'Equation Number', 'Normal',
+        ppr('right', 0, 6, 6, 1.0) + rpr(song, 'Times New Roman', 12, False))
     # 基础样式保留右编号制表位（也供 latex 中转使用）。OMML 后处理会按
     # 实际页面/单元格宽度写入直接制表位和前置 TAB，并为编号留出空间。
-    tabs = '<w:tabs><w:tab w:val="right" w:pos="%d"/></w:tabs>' % TEXT_WIDTH_TWIPS
-    xml = add_style(xml, EQNUMBERED_STYLE_ID, 'Equation Numbered', 'Normal',
-                    ppr(None, 0, 6, 6, 1.0, extra=tabs)
-                    + rpr(song, 'Cambria Math', 12, False))
+    tabs = '<w:tabs><w:tab w:val="right" w:pos="%d"/></w:tabs>' % width
+    add(EQNUMBERED_STYLE_ID, 'Equation Numbered', 'Normal',
+        ppr(None, 0, 6, 6, 1.0, extra=tabs) + rpr(song, 'Cambria Math', 12, False))
     # 字符样式：--math-mode latex 时承载 LaTeX 源码。等宽 + 蓝色，肉眼一眼能认出
     # 哪些还没转成公式；MathType / AxMath 批量转换后这些样式自然消失。
     # 注意：样式「名称」必须与 styleId 一致。Word 的对象模型和查找功能都按名称匹配
     # （ActiveDocument.Styles("MathSource") / Find.Style = "MathSource"），
     # 名称写成 "Math Source (LaTeX)" 会让配套 VBA 宏整条路线失效。
-    xml = add_style(xml, MATHSRC_STYLE_ID, MATHSRC_STYLE_ID, None,
-                    '<w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" '
-                    'w:eastAsia="Consolas" w:cs="Consolas"/>'
-                    '<w:color w:val="1F4E79"/><w:sz w:val="21"/>'
-                    '<w:szCs w:val="21"/></w:rPr>', stype='character')
-    return xml, missing
+    add(MATHSRC_STYLE_ID, MATHSRC_STYLE_ID, None,
+        '<w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" '
+        'w:eastAsia="Consolas" w:cs="Consolas"/>'
+        '<w:color w:val="1F4E79"/><w:sz w:val="21"/>'
+        '<w:szCs w:val="21"/></w:rPr>', stype='character')
+    return xml
 
 
 def patch_settings_xml(xml, math_font='Cambria Math'):

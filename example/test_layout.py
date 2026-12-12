@@ -142,6 +142,24 @@ def main():
                 assert any(link.get('uri') == 'https://example.com/source' for link in page.hyperlinks), '链接丢失'
                 results[name] = {'pages': 1, 'tail_and_link': 'preserved'}
 
+            # 列表序号实际取决于 Word 的编号定义，单查 numPr 是否存在不够。
+            for numbering in ('all', 'none'):
+                name = 'list_' + mode + '_' + numbering
+                pdf = convert_render(name, '1. $$x=1$$\n2. $$y=2$$\n3. Conclusion.\n'
+                                     '4. Before $$z=3$$ after.\n5. End.\n',
+                                     mode=mode, numbering=numbering)
+                with pdfplumber.open(pdf) as document:
+                    page = document.pages[0]
+                    check_bounds(page)
+                    labels = [w for w in page.extract_words() if re.fullmatch(r'\d+\.', w['text'])]
+                    assert [w['text'] for w in labels] == ['1.', '2.', '3.', '4.', '5.'], page.extract_text()
+                    assert max(abs(w['x0'] - labels[2]['x0']) for w in labels) < 2, '列表序号未对齐'
+                    for label, var in zip(labels, 'xy'):
+                        assert any(c['text'] == var and abs(c['top'] - label['top']) < 3
+                                   for c in page.chars), '列表序号与公式分行'
+                    results[name] = {'items': len(labels)}
+                    print('PASS', name, results[name], flush=True)
+
         # 200 项已在旧版实测裁切；新版本必须拒绝，且不能发布新的 DOCX/PDF。
         src, docx, pdf = (out / ('too_tall.' + suffix) for suffix in ('md', 'docx', 'pdf'))
         src.write_text('$$y=' + '+'.join('a_{%d}x^{%d}' % (i, i) for i in range(1, 201)) + '$$\n')
