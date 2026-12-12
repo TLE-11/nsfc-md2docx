@@ -21,6 +21,7 @@ import zipfile
 from xml.dom import minidom
 
 from equation_layout import LayoutError, document_width, document_height, layout_equations
+from make_reference import FONT_PROFILES, add_equation_styles
 
 
 def _console_safe():
@@ -70,6 +71,11 @@ def number_xml(num, bmk, ids, seq_field):
             '<w:r><w:t>）</w:t></w:r>' % (bid, bmk, inner, bid))
 
 
+def list_properties(para_xml):
+    props = re.search(r'<w:numPr>.*?</w:numPr>', para_xml, re.S)
+    return props.group(0) if props else ''
+
+
 def numbered_eq_p(math_para_xml, num, bmk, ids, seq_field):
     """把「块公式段落 + 编号」合成单个段落：公式 （n）。
 
@@ -87,18 +93,15 @@ def numbered_eq_p(math_para_xml, num, bmk, ids, seq_field):
     m = OMATHPARA.search(math_para_xml)
     if m:
         # omml 模式：完整保留显示公式容器
-        return ('<w:p><w:pPr><w:pStyle w:val="EquationNumbered"/></w:pPr>'
-                '%s<w:r><w:tab/></w:r>%s</w:p>'
-                % (m.group(0),
-                   number_xml(num, bmk, ids, seq_field)))
-    # latex 模式：取段落内容（MathSource run）
-    body = re.sub(r'^<w:p(?:\s[^>]*)?>|</w:p>$', '', math_para_xml)
-    body = re.sub(r'<w:pPr>.*?</w:pPr>|<w:pPr/>', '', body, flags=re.S)
-    body = re.sub(r'<w:bookmark(?:Start|End)[^>]*/>', '', body)
-    return ('<w:p><w:pPr><w:pStyle w:val="EquationNumbered"/></w:pPr>'
+        body = m.group(0)
+    else:
+        # latex 模式：取段落内容（MathSource run）
+        body = re.sub(r'^<w:p(?:\s[^>]*)?>|</w:p>$', '', math_para_xml)
+        body = re.sub(r'<w:pPr>.*?</w:pPr>|<w:pPr/>', '', body, flags=re.S)
+        body = re.sub(r'<w:bookmark(?:Start|End)[^>]*/>', '', body)
+    return ('<w:p><w:pPr><w:pStyle w:val="EquationNumbered"/>%s</w:pPr>'
             '%s<w:r><w:tab/></w:r>%s</w:p>'
-            % (body,
-               number_xml(num, bmk, ids, seq_field)))
+            % (list_properties(math_para_xml), body, number_xml(num, bmk, ids, seq_field)))
 
 
 
@@ -139,6 +142,11 @@ def fill_eqrefs(xml, stats):
 
 def set_style(para_xml, style_id, extra_ppr=''):
     """把段落样式换成 style_id，并可追加 pPr 片段。"""
+    extra_ppr = list_properties(para_xml) + extra_ppr
+    if style_id == 'EquationPara' and '<w:numPr>' in extra_ppr:
+        # 列表序号不能随公式一起居中。OMML 自带的对齐方式会覆盖段落对齐。
+        extra_ppr += '<w:jc w:val="left"/>'
+        para_xml = para_xml.replace('<m:jc m:val="center"/>', '<m:jc m:val="left"/>', 1)
     new_ppr = '<w:pPr><w:pStyle w:val="%s"/>%s</w:pPr>' % (style_id, extra_ppr)
     if re.search(r'<w:pPr>.*?</w:pPr>', para_xml, re.S):
         return re.sub(r'<w:pPr>.*?</w:pPr>', new_ppr, para_xml, count=1, flags=re.S)
@@ -219,17 +227,24 @@ def is_display_math(para_xml):
         rest = MATHSRC_RUN.sub('', para_xml)
     else:
         return False
-    rest = re.sub(r'⟦[A-Z]+(?::[^⟧]*)?⟧', '', plain(rest))
-    return rest.strip() == ''
+    return not strip_marks(plain(rest)).strip()
 
 
 def strip_marks(para_xml):
-    """去掉段落里残留的 ⟦...⟧ 标记文本。"""
-    return re.sub(r'⟦[A-Z]+(?::[^⟧]*)?⟧', '', para_xml)
+    """只消费公式编号，同行的缺图、图占位仍需分别处理。"""
+    return EQNO.sub('', para_xml)
 
 
 RUN_RE = re.compile(r'<w:r>(?:(?!</w:r>).)*?</w:r>', re.S)
-MARK_ONLY = re.compile(r'^(?:⟦[A-Z]+(?::[^⟧]*)?⟧)+$')
+EQNO = re.compile(r'⟦EQNO:([^|⟧]*)\|([^|⟧]*)\|(\d+)⟧')
+MISSING_IMAGE = re.compile(r'⟦MISSINGIMGX:([a-f0-9]*)⟧|⟦MISSINGIMG:([^⟧]*)⟧')
+
+
+def missing_name(match):
+    """兼容旧预处理稿中的明文文件名。"""
+    if match[1] is None:
+        return match[2]
+    return bytes.fromhex(match[1]).decode('utf-8')
 
 
 def split_inline_display(para_xml, namespaces):
@@ -267,7 +282,7 @@ def split_inline_display(para_xml, namespaces):
         return [para_xml]
     groups = []
     for display, node in pieces:
-        marker = MARK_ONLY.fullmatch(plain(node.toxml())) is not None
+        marker = EQNO.fullmatch(plain(node.toxml())) is not None
         if groups and not display and (not groups[-1][0] or marker):
             groups[-1][1].append(node)
         else:
@@ -279,6 +294,10 @@ def split_inline_display(para_xml, namespaces):
             p = para.cloneNode(False)
             for node in ppr + nodes:
                 p.appendChild(node.cloneNode(True))
+            # 一个列表项拆成正文、公式、尾文后，只有首段保留列表序号。
+            if out:
+                for num in p.getElementsByTagName('w:numPr'):
+                    num.parentNode.removeChild(num)
             out.append(p.toxml())
     return out
 
@@ -431,9 +450,22 @@ def process(xml, stats, math_list=None, seq_field=True):
             continue
 
         txt = plain(x)
+        item_props = ''
+        if '⟦LISTEQ⟧' in txt:
+            j = i + 1
+            while j < len(blocks) and not blocks[j][1].strip():
+                j += 1
+            if (txt.strip() == '⟦LISTEQ⟧' and j < len(blocks)
+                    and blocks[j][0] == 'p' and is_display_math(blocks[j][1])):
+                item_props = list_properties(x)
+                i, x = j, blocks[j][1]
+            else:
+                # 看似列表但 Pandoc 按普通正文解析时，只去掉临时标记。
+                x = x.replace('⟦LISTEQ⟧', '')
+            txt = plain(x)
 
         # --- 1/2: 编号公式 -> 制表位段落 -----------------------------
-        eq = re.search(r'⟦EQNO:([^|⟧]*)\|([^|⟧]*)\|(\d+)⟧', txt)
+        eq = EQNO.search(txt)
         if eq:
             num, bmk = eq.group(1), eq.group(2)
             # 情况 A（latex 模式）：公式与编号标记在同一段落
@@ -454,34 +486,26 @@ def process(xml, stats, math_list=None, seq_field=True):
                 # 编号标记所在的段落可能还带着正文：原文存在把 $$ 与正文写在同一段的
                 # 写法，pandoc 会把公式拆成独立段落，标记则落在后半段正文里。
                 # 剥掉标记后若仍有内容必须保留，否则整段正文被吞掉。
-                rest = strip_marks(x)
-                if keep_para(rest):
-                    out.append(rest)
-                    stats['tail_kept'] += 1
-                i += 1
-                continue
-            stats['eqnum_orphan'] += 1
-
-        # --- 3: 缺失图片 --------------------------------------------
-        mi = re.search(r'⟦MISSINGIMG:([^⟧]*)⟧', txt)
-        if mi:
-            # 段落里还有其他正文（行内插图缺图）：就地换红色占位 run。
-            # 整段替换会把同段落的正文一起吞掉。
-            if plain(strip_marks(x)).strip():
-                new_x = replace_token_runs(
-                    x, re.compile(r'⟦MISSINGIMG:([^⟧]*)⟧'),
-                    lambda m: red_run('［待插入图片：%s］' % m.group(1)))
-                if '⟦MISSINGIMG' not in new_x:
-                    out.append(new_x)
-                    stats['missing_img'] += 1
+                x = strip_marks(x)
+                if not keep_para(x):
                     i += 1
                     continue
-            p = ('<w:p><w:pPr><w:pStyle w:val="Caption"/></w:pPr>%s</w:p>'
-                 % red_run('［待插入图片：%s］' % mi.group(1)))
-            out.append(p)
-            stats['missing_img'] += 1
-            i += 1
-            continue
+                txt = plain(x)
+                stats['tail_kept'] += 1
+            else:
+                stats['eqnum_orphan'] += 1
+
+        # --- 3: 缺失图片 --------------------------------------------
+        if MISSING_IMAGE.search(txt):
+            def placeholder(match):
+                stats['missing_img'] += 1
+                name = xesc(missing_name(match)) if match[1] is not None else match[2]
+                return red_run('［待插入图片：%s］' % name)
+
+            x = replace_token_runs(x, MISSING_IMAGE, placeholder)
+            if not MISSING_IMAGE.sub('', txt).strip():
+                x = set_style(x, 'Caption')
+            txt = plain(x)
 
         # --- 4: 图占位 ----------------------------------------------
         if '⟦FIGPH⟧' in txt:
@@ -503,7 +527,7 @@ def process(xml, stats, math_list=None, seq_field=True):
 
         # --- 6: 未编号块公式 ----------------------------------------
         if is_display_math(x):
-            out.append(set_style(strip_marks(x), 'EquationPara'))
+            out.append(set_style(strip_marks(x), 'EquationPara', item_props))
             stats['eq_plain'] += 1
             i += 1
             continue
@@ -525,6 +549,7 @@ def main():
     ap.add_argument('dst')
     ap.add_argument('--math-json', help='latex 模式下 pre.py 落盘的公式源码')
     ap.add_argument('--number-style', choices=['plain', 'chapter'], default='plain')
+    ap.add_argument('--font-profile', choices=sorted(FONT_PROFILES), default='windows')
     a = ap.parse_args()
     _console_safe()
 
@@ -541,18 +566,25 @@ def main():
     wrapped = 0
     with zipfile.ZipFile(a.src) as zin:
         changed = {}
-        styles = zin.read('word/styles.xml')
         width = document_width(zin.read('word/document.xml'))
         height = document_height(zin.read('word/document.xml'))
+        for name in ('word/document.xml', 'word/footnotes.xml', 'word/endnotes.xml'):
+            if name in zin.namelist():
+                changed[name] = process(zin.read(name).decode('utf-8'), stats, math_list,
+                                        seq_field=(a.number_style == 'plain'))
+        used = {sid for xml in changed.values()
+                for sid in re.findall(r'<w:[pr]Style w:val="([^"]+)"', xml)}
         try:
-            for name in ('word/document.xml', 'word/footnotes.xml', 'word/endnotes.xml'):
-                if name not in zin.namelist():
-                    continue
-                xml = process(zin.read(name).decode('utf-8'), stats, math_list,
-                              seq_field=(a.number_style == 'plain'))
+            styles = add_equation_styles(zin.read('word/styles.xml').decode('utf-8'),
+                                         FONT_PROFILES[a.font_profile], round(width * 20), used)
+        except ValueError as error:
+            sys.exit('[post] %s' % error)
+        try:
+            for name, xml in changed.items():
                 xml, count = layout_equations(xml, styles, width, height)
                 wrapped += count
                 changed[name] = xml.encode('utf-8')
+            changed['word/styles.xml'] = styles.encode('utf-8')
         except LayoutError as error:
             sys.exit('[post] 公式排版失败: %s' % error)
         fd, temporary = tempfile.mkstemp(prefix='.md2docx-', suffix='.docx',
