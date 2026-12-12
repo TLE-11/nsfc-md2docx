@@ -13,10 +13,13 @@
 用法: python3 pre.py 输入.md 输出.md [--assets 附件搜索目录 ...]
 """
 import argparse
+import hashlib
 import json
 import os
 import re
 import sys
+from pathlib import Path
+from urllib.parse import quote
 
 
 def _console_safe():
@@ -39,6 +42,7 @@ MATH = re.compile(
     r'|(?<!\\)\\begin\{(?P<env>equation\*?)\}(?P<equation>.+?)\\end\{(?P=env)\}',
     re.S)
 DISPLAY_DELIMITER = re.compile(r'(?<!\\)(?:\$\$|\\[\[\]]|\\(?:begin|end)\{equation\*?\})')
+CITATION_NUMBERS = re.compile(r'[ \t]*\d+(?:[ \t]*[,，、–—~～-][ \t]*\d+)*[ \t]*')
 
 # 代码区域：围栏代码块 + 行内代码。必须先摘出来，否则文档里只要出现讨论 $ 或 $$
 # 的代码段（技术文档里很常见），就会被当成公式定界符，导致后面所有公式配对错位。
@@ -141,13 +145,25 @@ def iter_noncode_lines(text):
         offset += len(ln) + 1
 
 
+def separate_figures(text):
+    """单行图占位自成一段。相邻图片是否成为带题注的独立插图也取决于这个边界。"""
+    if '【图占位' not in text:
+        return text
+    return '\n'.join('\n' + line + '\n' if not code and re.fullmatch(r'【图占位[^】]*】[ \t]*', line)
+                     else line for code, line in iter_noncode_lines(text))
+
+
 def map_math(text, fn_block, fn_inline):
     """规整各类公式，跳过代码和注释。"""
     def on_plain(seg, offset):
-        out, pos = [], 0
+        out, pos, citation = [], 0, False
         for m in MATH.finditer(seg):
-            out.append(seg[pos:m.start()])
+            gap = seg[pos:m.start()]
+            out.append(gap)
             pos = m.end()
+            # 只延续上一条文献的语义，避免把 \[x\] \[2\] 的第二条公式变成引用。
+            follows_citation = citation and re.fullmatch(r'[ \t]*[、，,；;~～–—-]?[ \t]*', gap)
+            citation = False
             if m.group('inline') or m.group('paren'):
                 out.append(fn_inline(m.group('inline') or compact_math(m.group('paren'))))
                 # Pandoc 会把紧跟数字的结束 $ 当作普通文本。实体解码后仍是原数字。
@@ -158,6 +174,12 @@ def map_math(text, fn_block, fn_inline):
             body = m.group('display') or m.group('bracket') or m.group('equation')
             start = offset + m.start()
             prefix = text[text.rfind('\n', 0, start) + 1:start]
+            # 正文中的文献\[1\] 是 Markdown 转义。独立成行的 \[1\] 仍是显示公式。
+            if (m.group('bracket') and CITATION_NUMBERS.fullmatch(body)
+                    and (follows_citation or re.search(r'[\w）)】](?:\*\*)?[ \t]*$', prefix))):
+                citation = True
+                out.append(m.group(0))
+                continue
             quote = re.match(r'^(?:[ \t]*>[ \t]?)+', prefix)
             if quote:
                 depth = quote.group(0).count('>')
@@ -192,7 +214,8 @@ def strip_math_comments(body):
 
 FONT_CMDS = {'rm': 'mathrm', 'bf': 'mathbf', 'it': 'mathit',
              'sf': 'mathsf', 'tt': 'mathtt', 'cal': 'mathcal'}
-FONT_RE = re.compile(r'\\(' + '|'.join(FONT_CMDS) + r')(?![A-Za-z])')
+# 先消费成对的反斜杠。\\rm 是换行后跟变量 rm，\\\rm 才包含字体命令。
+FONT_RE = re.compile(r'\\\\|\\(' + '|'.join(FONT_CMDS) + r')(?![A-Za-z])')
 
 
 def _match_brace(s, i):
@@ -215,7 +238,7 @@ def _match_brace(s, i):
 def fix_font_cmds(m, stats):
     """{\rm abc} -> {\mathrm{abc}}；\rm 作用到所在分组末尾，需要花括号配对。"""
     while True:
-        hit = FONT_RE.search(m)
+        hit = next((t for t in FONT_RE.finditer(m) if t.group(1)), None)
         if not hit:
             return m
         cmd = FONT_CMDS[hit.group(1)]
@@ -245,7 +268,7 @@ def fix_font_cmds(m, stats):
 
 # --------------------------------------------------------------- 2. \tag 提取
 
-TAG_RE = re.compile(r'\\tag\{([^}]*)\}')
+TAG_RE = re.compile(r'(?<!\\)((?:\\\\)*)\\tag\{([^}]*)\}')
 # ------------------------------------------------------------------ 主处理流程
 
 def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
@@ -262,8 +285,8 @@ def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
     # --- 2: 块公式里摘 \tag ---------------------------------
     def on_block(body):
         body = strip_math_comments(body)
-        tags = TAG_RE.findall(body)
-        body = TAG_RE.sub('', body)
+        tags = [tag.strip() for _, tag in TAG_RE.findall(body)]
+        body = TAG_RE.sub(r'\1', body)
         # 块公式内部的空行会在 markdown 层断段，导致 pandoc 拿不到闭合的 $$，
         # 整个公式被静默吞掉（只剩两个孤立的 $$）。空行在 LaTeX 数学里无意义，直接压掉。
         # 先去掉首尾空白（摘掉 \tag 常留下尾部空行，那种无害），再统计真正危险的内部空行。
@@ -302,7 +325,7 @@ def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
             return '⟦MATHI:%d⟧' % idx
         return '$' + body + '$'
 
-    text = map_math(text, on_block, on_inline)
+    text = separate_figures(map_math(text, on_block, on_inline))
 
     # --- 4: Obsidian wikilink 图片 --------------------------------------
     # 一次性建文件名索引：原实现每张图都全目录 os.walk，图多目录大时是 O(图x目录)
@@ -330,9 +353,15 @@ def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
         path = resolve(name)
         if path:
             stats['img_found'] += 1
-            # 尖括号包裹路径：含空格（中文文件名/目录很常见）或 Windows 反斜杠时
-            # 裸写会被 markdown 从空格处截断或把 \ 当转义符，<> 内一律按字面解析
-            return '![](<%s>)' % path
+            # Pandoc 会解码 Markdown 实体和 URL。文件系统路径中的 %20、&amp; 等
+            # 必须按字面编码一次，保留 Windows 盘符和路径分隔符。
+            image = Path(path).absolute()
+            url = quote(image.as_posix(), safe='/:')
+            if image.suffix.lower() in ('.png', '.jpg', '.jpeg', '.gif'):
+                hashes = stats.setdefault('image_hashes', {})
+                if url not in hashes:
+                    hashes[url] = hashlib.sha256(image.read_bytes()).hexdigest()
+            return '![](<%s>)' % url
         stats['img_missing'].append(name)
         # 纯 ASCII 令牌避免文件名被 Markdown 格式化，或在中西文交界处拆成多个 run。
         return '⟦MISSINGIMGX:%s⟧' % name.encode('utf-8').hex()
@@ -342,9 +371,9 @@ def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
     # --- 6: 图占位 ------------------------------------------------------
     def on_ph(m):
         stats['placeholders'] += 1
-        return '⟦FIGPH⟧' + m.group(1)
+        return '⟦FIGPH⟧' + m.group(1) + '⟦ENDPH⟧'
 
-    text = map_noncode(text, lambda s: re.sub(r'【(图占位[^】]*)】', on_ph, s))
+    text = map_noncode(text, lambda s: re.sub(r'【(图占位[^】\n]*)】', on_ph, s))
 
     # --- 5/7: 标题层级归一化 + 分隔线消歧 --------------------------------
     fixed = []
@@ -388,18 +417,35 @@ def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
 # ------------------------------------------------- 8. 编号分配与交叉引用
 
 EQ_MARK = re.compile(r'⟦EQ:([^⟧]*)⟧')
-H1_NUM = re.compile(r'^#\s+(\d+)')
+H1_NUM = re.compile(r'^#\s+(?:(\d+)|第\s*(\d+|[一二三四五六七八九]?十[一二三四五六七八九]?'
+                    r'|[零一二三四五六七八九])\s*章)')
+
+
+def chapter_number(match):
+    """兼容 # 2、# 第2章 和 # 第二章 等一级标题。"""
+    value = match.group(1) or match.group(2)
+    if value.isdigit():
+        return value
+    digits = '零一二三四五六七八九'
+    tens, sep, ones = value.partition('十')
+    if not sep:
+        return str(digits.index(value))
+    return str(10 * digits.index(tens or '一') + digits.index(ones or '零'))
+
+
 # 允许段内软换行，但不能跨空行把下一段的「（1）」接到上一段。
 REF_SPACE = r'[^\S\n]*(?:\n[^\S\n]*)?'
-REF_NUMBER = r'[（(]' + REF_SPACE + r'(\d+)' + REF_SPACE + r'[)）]'
+REF_ID = r'\d+(?:-\d+)?'
+REF_NUMBER = r'[（(]' + REF_SPACE + '(' + REF_ID + r'|\*\*' + REF_ID + r'\*\*)' + REF_SPACE + r'[)）]'
+REF_ITEM = r'(?:' + REF_NUMBER + r'|\*\*' + REF_NUMBER + r'\*\*)'
 REF_RE = re.compile(
     # 先跳过数学、内部标记和链接目标。脚注定义「[^1]: ...」仍属于正文。
     r'(?P<literal>(?s:' + MATH.pattern + ')'
     + r'|⟦[^⟧]*⟧|\]\((?:[^()\n]|\([^()\n]*\))*\)|<https?://[^>\n]+>'
       r'|^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*\S+)'
     # 保留「式」「公式」「等式」等引用，排除「方式」「模式」「形式」等普通用词。
-    + r'|(?<![方模形样格范款仪])式' + REF_SPACE + REF_NUMBER
-    + r'(?:' + REF_SPACE + r'[—–－\-至~～、，,和及与或]' + REF_SPACE + REF_NUMBER + r')*',
+    + r'|(?<![方模形样格范款仪])式' + REF_SPACE + REF_ITEM
+    + r'(?:' + REF_SPACE + r'[—–－\-至~～、，,和及与或]' + REF_SPACE + REF_ITEM + r')*',
     re.M)
 
 
@@ -425,7 +471,7 @@ def assign_numbers(text, stats, number='all', style='plain'):
             continue
         h = H1_NUM.match(ln)
         if h:
-            chapter = h.group(1)
+            chapter = chapter_number(h)
             seq_chapter = 0
 
         def on_mark(m):
@@ -460,13 +506,14 @@ def assign_numbers(text, stats, number='all', style='plain'):
             return m.group(0)
 
         def replace_number(part):
-            old = part.group(1)
+            old = part.group(1).strip('*')
             if old in tag2num:
                 if tag2num[old] is None:
                     return part.group(0)
                 num, bmk = tag2num[old]
                 stats['ref_remapped'] += 1
-                return '⟦EQREF:%s\\|%s⟧' % (bmk, num)
+                ref = '⟦EQREF:%s\\|%s⟧' % (bmk, num)
+                return ref if old == part.group(1) else '**' + ref + '**'
             stats['ref_unresolved'].append('式' + part.group(0))
             return part.group(0)
         return re.sub(REF_NUMBER, replace_number, m.group(0))

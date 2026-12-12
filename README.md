@@ -45,7 +45,7 @@ The pipeline itself is language-agnostic. What is currently Chinese-specific:
 | Typography presets | SimSun / SimHei / KaiTi (reviewers' machines always have them) | Fonts are just presets — edit `SPEC` in `make_reference.py` |
 | In-text reference rewriting | matches `式（n）` / `式(n)` | `Eq. (n)` is **not** rewritten yet |
 | Caption detection | matches `图 N：` / `表 N：` | `Figure 1:` is **not** styled yet |
-| `--number-style chapter` | chapter number read from digit-leading headings (`# 2 …`) | falls back to plain numbering |
+| `--number-style chapter` | accepts `# 第2章` and `# 第二章` (Chinese numerals from 0 to 99) | accepts digit-leading headings such as `# 2 Methods` |
 | `verify.py` content check | character-by-character comparison of CJK text | equation-count checks still apply; the text diff does not |
 
 Everything else — equation conversion, numbering, tab-stop layout, field codes,
@@ -151,6 +151,11 @@ and `\begin{equation}...\end{equation}` (including `equation*`). The `--number`
 option controls numbering. Commands such as `\cite{...}` and `\textbf{...}` in prose
 remain literal text. They do not generate a bibliography or apply LaTeX formatting.
 
+Escaped numeric citations after text, such as `文献\[1\]` and `文献\[2-4\]`, remain
+in the paragraph. For a numeric display equation, put `\[1\]` on its own line or
+use `$$1$$`. Simple comparisons such as `p<α 且 z>0` are preserved in prose.
+Use `$...$` for complex expressions.
+
 | Problem | What actually happens without it |
 |---|---|
 | `\rm` and other legacy font commands | texmath **does not support** `\rm`/`\bf`/`\it` and silently degrades the **whole equation into literal LaTeX text** — the #1 cause of "my equations turned into code". Rewritten to `\mathrm{}` etc. |
@@ -183,12 +188,14 @@ cannot be stored in the file, so it had to be turned off manually on every machi
 The tab-stop scheme has no table, hence no gridlines. `verify.py` checks that the
 document contains none.
 
-Numbers are `SEQ` fields; in-text references are `REF` fields pointing at numbered
-bookmarks, so pressing F9 in Word renumbers everything consistently.
+By default Word uses `SEQ` fields for numbers and `REF` fields for references to
+bookmarked numbers. F9 updates both. Chapter numbering restarts at 1 in each
+numbered chapter and uses static labels.
 
 **Renumbering would scramble existing references**, so pre.py builds an
 `old \tag → new number` map and rewrites the `式（n）` references in the body text.
 Lists such as `式（7）、（8）和（9）` and ranges such as `式（7）至（9）` are supported.
+Chapter tags such as `\tag{2-1}` also update matching references such as `式（2-1）`.
 Missing or duplicate tags leave that reference unchanged and trigger a warning.
 The rule skips common non-references such as `方式（1）`. Review ambiguous wording manually.
 
@@ -208,7 +215,8 @@ Checks:
 - **character-by-character comparison of visible CJK text** (parsed from the
   Pandoc document tree, with footnotes expanded in reading order; code, math and
   link destinations excluded) — catches swallowed paragraphs
-- image counts, missing Obsidian image names and occurrences, and REF targets, counts and cached values
+- visible angle-bracket text, hyperlinks, footnote references and REF field targets, counts and cached values
+- image counts and missing Obsidian image names and occurrences. The pipeline also follows image relationships and compares embedded PNG, JPEG and GIF files from Obsidian links with the original files by SHA-256
 - equation-number continuity; `\tag` count matches the number of numbered equations
 - no leftover internal markers, no leaked Markdown syntax, no unprocessed alignment markers; literal `\&` characters are preserved
 - OOXML structure: table cells must contain a paragraph; adjacent tables must not

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """真实 pandoc 转换回归；独立检查产物，而非只匹配「全部检查通过」。"""
+from base64 import b64decode
 import re
 from pathlib import Path
 import shutil
@@ -19,6 +20,11 @@ NS = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main',
 W = '{%s}' % NS['w']
 
 
+def numbered_equations(tree):
+    return [''.join(p.itertext()).replace('$$', '') for p in tree.findall('.//w:p', NS)
+            if p.find('w:pPr/w:pStyle[@w:val="EquationNumbered"]', NS) is not None]
+
+
 class ConversionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -34,14 +40,16 @@ class ConversionTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def convert(self, name, mode='omml', text=None, success=True, number='all', reference=None):
+    def convert(self, name, mode='omml', text=None, success=True, number='all', reference=None,
+                number_style='plain'):
         src = FIXTURES / (name + '.md')
         if text is not None:
             src = self.work / (name + '.md')
             src.write_text(text, encoding='utf-8')
         out = self.work / ('%s-%s-%s.docx' % (name, mode, number))
         command = [sys.executable, str(self.repo / 'md2docx.py'), str(src), '-o', str(out),
-                   '--assets', str(FIXTURES), '--math-mode', mode, '--number', number]
+                   '--assets', str(FIXTURES), '--math-mode', mode, '--number', number,
+                   '--number-style', number_style]
         if reference:
             command += ['--reference', str(reference)]
         result = subprocess.run(command,
@@ -55,6 +63,16 @@ class ConversionTests(unittest.TestCase):
             parts = {n: z.read(n) for n in z.namelist()}
         return ET.fromstring(parts['word/document.xml']), parts, log
 
+    def assert_verification_fails(self, src, parts, expected, *options):
+        damaged = self.work / 'damaged.docx'
+        with zipfile.ZipFile(damaged, 'w') as z:
+            for key, value in parts.items():
+                z.writestr(key, value)
+        result = subprocess.run([sys.executable, str(self.repo / 'verify.py'), str(src),
+                                 str(damaged), *options], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(expected, result.stdout)
+
     def test_literal_ampersand_and_alignment(self):
         tree, _, _ = self.convert('literal_amp', text=(
             r'公司名称 $R\&D$ 和 $\text{R\&D}$。' + '\n\n' +
@@ -65,6 +83,7 @@ class ConversionTests(unittest.TestCase):
 
     def test_tex_delimiters_and_prose(self):
         text = (r'当 x<y 且 y>0 时，计算 \(\alpha + \beta\)，见式（8）。' '\n\n'
+                '统计检验要求 p<α 且 z>0。当 x<y 或者 z>0 时成立。若 x<y 则 z>0。\n\n'
                 r'\[\frac{a+b}{c}\]' '\n\n'
                 '\\begin{equation}\n    R=x+1 \\tag{8}\n\\end{equation}\n\n'
                 r'实验设备为 \textbf{高性能计算集群}，见 \cite{Li2026}。' '\n\n'
@@ -74,6 +93,7 @@ class ConversionTests(unittest.TestCase):
                 tree, _, _ = self.convert('tex_delimiters', mode, text=text)
                 visible = ''.join(tree.itertext())
                 self.assertIn('当 x<y 且 y>0 时', visible)
+                self.assertIn('统计检验要求 p<α 且 z>0。当 x<y 或者 z>0 时成立。若 x<y 则 z>0。', visible)
                 self.assertIn('见式（2）', visible)
                 self.assertIn(r'\textbf{高性能计算集群}，见 \cite{Li2026}', visible)
                 self.assertIn(r'\[z\]', visible)
@@ -86,6 +106,26 @@ class ConversionTests(unittest.TestCase):
                 else:
                     for value in (r'$\alpha + \beta$', r'$$\frac{a+b}{c}$$', '$$R=x+1$$', '$x<y$'):
                         self.assertIn(value, visible)
+
+    def test_escaped_citations_do_not_consume_equation_numbers(self):
+        text = (r'详见文献\[1\]和文献\[2\]。另见**文献**\[3-4\]、\[5\]\[6\]。'
+                '\n\n' r'\[7\]' '\n\n' r'\[x\] \[8\]' '\n\n$$R=0$$')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                tree, _, _ = self.convert('citations', mode, text=text)
+                self.assertIn('详见文献[1]和文献[2]。另见文献[3-4]、[5][6]。', ''.join(tree.itertext()))
+                self.assertEqual(numbered_equations(tree), ['7（1）', 'x（2）', '8（3）', 'R=0（4）'])
+
+    def test_aligned_row_start_is_not_a_font_command(self):
+        text = r'$$\begin{aligned}a&=1\\rm&=2\\\rm C&=3\end{aligned}$$'
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                tree, _, _ = self.convert('aligned_rows', mode, text=text)
+                if mode == 'omml':
+                    rows = tree.findall('.//m:eqArr/m:e', NS)
+                    self.assertEqual([''.join(row.itertext()) for row in rows], ['a=1', 'rm=2', 'C=3'])
+                else:
+                    self.assertIn(r'a&=1\\rm&=2\\\mathrm{C}&=3', ''.join(tree.itertext()))
 
     def test_macros_and_adjacent_parenthesized_math(self):
         text = (r'\newcommand{\R}{\mathbb{R}}' '\n\n'
@@ -115,17 +155,8 @@ class ConversionTests(unittest.TestCase):
         prepared = src.with_suffix('.pre.md')
         subprocess.run([sys.executable, str(self.repo / 'pre.py'), str(src), str(prepared)],
                        check=True, capture_output=True)
-        damaged = src.with_suffix('.docx')
-        with zipfile.ZipFile(damaged, 'w') as z:
-            for part, data in parts.items():
-                if part == 'word/document.xml':
-                    data = data.replace(b'b.png', b'a.png')
-                z.writestr(part, data)
-        result = subprocess.run([sys.executable, str(self.repo / 'verify.py'), str(src),
-                                 str(damaged), '--prepared-md', str(prepared)],
-                                capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('缺图占位', result.stdout)
+        parts['word/document.xml'] = parts['word/document.xml'].replace(b'b.png', b'a.png')
+        self.assert_verification_fails(src, parts, '缺图占位', '--prepared-md', str(prepared))
 
     def test_list_items_with_equations_keep_one_number_each(self):
         for mode in ('omml', 'latex'):
@@ -154,6 +185,20 @@ class ConversionTests(unittest.TestCase):
                 refs = [f.get(W + 'instr').split()[1] for f in tree.findall('.//w:fldSimple', NS)
                         if ' REF ' in f.get(W + 'instr', '')]
                 self.assertEqual(refs, ['eq_1', 'eq_3', 'eq_4', 'eq_2'])
+
+    def test_chapter_numbers_and_reference_targets(self):
+        text = ('# 1 引言\n\n$$a=0$$\n\n# 第2章 方法\n\n$$x=1$$\n\n'
+                '$$y=2 \\tag{2-1}$$\n\n# 第三章 结果\n\n$$z=3 \\tag{3-9}$$\n\n'
+                '根据式（2-1）和（3-9）可知。另见式**（2-1）**、式（**3-9**）。')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                tree, _, _ = self.convert('chapters', mode, text=text, number_style='chapter')
+                self.assertEqual(numbered_equations(tree),
+                                 ['a=0（1-1）', 'x=1（2-1）', 'y=2（2-2）', 'z=3（3-1）'])
+                self.assertIn('根据式（2-2）和（3-1）可知。另见式（2-2）、式（3-1）。', ''.join(tree.itertext()))
+                refs = [f.get(W + 'instr').split()[1] for f in tree.findall('.//w:fldSimple', NS)
+                        if ' REF ' in f.get(W + 'instr', '')]
+                self.assertEqual(refs, ['eq_3', 'eq_4', 'eq_3', 'eq_4'])
 
     def test_reference_literals_and_ambiguous_tags(self):
         for mode in ('omml', 'latex'):
@@ -251,6 +296,37 @@ class ConversionTests(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_wiki_filenames_are_literal(self):
+        target = (FIXTURES / 'assets/plot.png').read_bytes()
+        other = b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/'
+                          'x8AAwMCAO+aBwAAAABJRU5ErkJggg==')
+        for literal, decoded in [('x%20a.png', 'x a.png'), ('x&amp;b.png', 'x&b.png')]:
+            (self.work / literal).write_bytes(target)
+            (self.work / decoded).write_bytes(other)
+            for mode in ('omml', 'latex'):
+                with self.subTest(mode=mode, filename=literal):
+                    _, parts, _ = self.convert('wiki_literal', mode, text='![[%s]]' % literal)
+                    media = [data for path, data in parts.items() if path.startswith('word/media/')]
+                    self.assertEqual(media, [target])
+
+    def test_note_image_relationship_and_content(self):
+        src = self.work / 'note_image.md'
+        image = (FIXTURES / 'assets/plot.png').read_bytes()
+        (self.work / 'note.png').write_bytes(image)
+        _, parts, _ = self.convert(src.stem, text='正文[^1]。\n\n[^1]: ![[note.png]]')
+        note = ET.fromstring(parts['word/footnotes.xml'])
+        rels = ET.fromstring(parts['word/_rels/footnotes.xml.rels'])
+        rid = note.find('.//{*}blip').get('{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed')
+        filename = 'word/' + next(r.get('Target') for r in rels if r.get('Id') == rid)
+        self.assertEqual(parts[filename], image)
+        # 保留图片数量和关系，替换实际媒体文件。
+        report = src.with_suffix('.json')
+        subprocess.run([sys.executable, str(self.repo / 'pre.py'), str(src),
+                        str(src.with_suffix('.pre.md')), '--report', str(report)],
+                       check=True, capture_output=True)
+        parts[filename] = b'wrong picture'
+        self.assert_verification_fails(src, parts, '嵌入图片与原图不符', '--pre-report', str(report))
+
     def test_display_math_in_table(self):
         for mode in ('omml', 'latex'):
             with self.subTest(mode=mode):
@@ -291,6 +367,30 @@ class ConversionTests(unittest.TestCase):
         _, parts, _ = self.convert('link_destination')
         rels = ET.fromstring(parts['word/_rels/document.xml.rels'])
         self.assertTrue(any(e.get('Target') == 'https://example.com/中文路径' for e in rels))
+
+    def test_figure_placeholder_after_link_and_note(self):
+        text = ('参见[原始数据](https://example.org/data)[^1]。\n'
+                '【图占位1：系统框架图】\n\n[^1]: N=300, p=0.003.')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                tree, _, _ = self.convert('figure_note', mode, text=text)
+                self.assertEqual(len(tree.findall('.//w:footnoteReference', NS)), 1)
+                self.assertEqual([''.join(e.itertext()) for e in tree.findall('.//w:hyperlink', NS)],
+                                 ['原始数据'])
+                highlighted = [''.join(r.itertext()) for r in tree.findall('.//w:r', NS)
+                               if r.find('w:rPr/w:highlight', NS) is not None]
+                self.assertEqual(highlighted, ['［图占位1：系统框架图］'])
+
+    def test_figure_placeholder_keeps_inline_content_and_adjacent_captions(self):
+        tree, _, _ = self.convert('figure_parts', text=(
+            '![单图题注](assets/plot.png)\n【图占位1：原图】\n'
+            '见[数据](https://example.org/data)【图占位2：细节】和 $x$。\n\n'
+            '![行内说明](assets/plot.png) ![[assets/plot.png]]'))
+        paragraphs = [''.join(p.itertext()).strip() for p in tree.findall('.//w:p', NS)]
+        self.assertEqual([p for p in paragraphs if p],
+                         ['单图题注', '［图占位1：原图］', '见数据［图占位2：细节］和 x。'])
+        self.assertEqual(len(tree.findall('.//w:drawing', NS)), 3)
+        self.assertEqual(len(tree.findall('.//w:hyperlink', NS)), 1)
 
     def test_comments_do_not_consume_equation_numbers(self):
         tree, _, _ = self.convert('comment_math')
@@ -495,6 +595,24 @@ class ConversionTests(unittest.TestCase):
                 self.assertIn('（3）', ''.join(tree.itertext()))
                 self.assertIn('（2）', ''.join(notes.itertext()))
 
+    def test_verifier_rejects_lost_prose_and_references(self):
+        src = self.work / 'prose_and_refs.md'
+        _, parts, _ = self.convert(src.stem, number_style='chapter', text=(
+            '# 2 方法\n\n$$x=1 \\tag{7}$$\n\n'
+            '由式（7）可知，x<y and α>0。参见[Data](https://example.org/data)[^1]。\n\n[^1]: N=300.'))
+        # 每次只改一处，汉字、公式数量及引用目标都保持不变。
+        part = 'word/document.xml'
+        original = parts[part]
+        for pattern, replacement in (
+                (rb'<w:footnoteReference\b[^>]*/>', b''),
+                (rb'<w:hyperlink\b[^>]*>(.*?)</w:hyperlink>', rb'\1'),
+                ('α'.encode(), b''),
+                (rb'(<w:fldSimple w:instr=" REF [^"]+">.*?<w:t>)2-1', rb'\g<1>2-9')):
+            with self.subTest(pattern=pattern):
+                parts[part], count = re.subn(pattern, replacement, original, count=1, flags=re.S)
+                self.assertEqual(count, 1)
+                self.assert_verification_fails(src, parts, '[verify] 失败')
+
     def test_verifier_rejects_swapped_number_caches(self):
         _, parts, _ = self.convert('range_refs')
         # 数字集合仍连续，但交换前两个公式的缓存值必须被拒绝。
@@ -503,15 +621,7 @@ class ConversionTests(unittest.TestCase):
         xml, count = re.subn(pattern, lambda m: m[1] + (b'2' if m[2] == b'1' else b'1') + m[3], xml)
         self.assertEqual(count, 2)
         parts['word/document.xml'] = xml
-        damaged = self.work / 'swapped-numbers.docx'
-        with zipfile.ZipFile(damaged, 'w') as z:
-            for name, data in parts.items():
-                z.writestr(name, data)
-        result = subprocess.run([sys.executable, str(self.repo / 'verify.py'),
-                                 str(FIXTURES / 'range_refs.md'), str(damaged)],
-                                capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('公式书签与编号不符', result.stdout)
+        self.assert_verification_fails(FIXTURES / 'range_refs.md', parts, '公式书签与编号不符')
 
     def test_image_caption_and_inline_alt(self):
         for inline in (False, True):
@@ -532,33 +642,18 @@ class ConversionTests(unittest.TestCase):
                 part = 'word/footnotes.xml' if name == 'footnote' else 'word/document.xml'
                 parts[part], count = re.subn(pattern, b'', parts[part], count=1, flags=re.S)
                 self.assertEqual(count, 1)
-                damaged = self.work / ('damaged-' + name + '.docx')
-                with zipfile.ZipFile(damaged, 'w') as z:
-                    for key, value in parts.items():
-                        z.writestr(key, value)
-                result = subprocess.run([sys.executable, str(self.repo / 'verify.py'),
-                                         str(FIXTURES / (name + '.md')), str(damaged)],
-                                        capture_output=True, text=True)
-                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn(expected, result.stdout)
+                self.assert_verification_fails(FIXTURES / (name + '.md'), parts, expected)
 
     def test_verifier_rejects_wrong_existing_reference_target(self):
         _, parts, _ = self.convert('range_refs')
         parts['word/document.xml'] = parts['word/document.xml'].replace(
             b' REF eq_2 ', b' REF eq_3 ', 1)
-        damaged = self.work / 'wrong-reference.docx'
-        with zipfile.ZipFile(damaged, 'w') as z:
-            for key, value in parts.items():
-                z.writestr(key, value)
         prepared = self.work / 'range_refs.pre.md'
         subprocess.run([sys.executable, str(self.repo / 'pre.py'),
                         str(FIXTURES / 'range_refs.md'), str(prepared)],
                        check=True, capture_output=True, text=True)
-        result = subprocess.run([sys.executable, str(self.repo / 'verify.py'),
-                                 str(FIXTURES / 'range_refs.md'), str(damaged),
-                                 '--prepared-md', str(prepared)], capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('REF 引用目标', result.stdout)
+        self.assert_verification_fails(FIXTURES / 'range_refs.md', parts, 'REF 引用目标',
+                                       '--prepared-md', str(prepared))
 
     def test_setext_heading(self):
         tree, _, _ = self.convert('setext_heading')
