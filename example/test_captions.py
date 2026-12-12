@@ -1,0 +1,119 @@
+"""图表编号、引用目标和保留原稿的真实转换回归。"""
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from xml.etree import ElementTree as ET
+import zipfile
+
+
+W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+
+
+class CaptionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory(prefix='nsfc-captions-')
+        cls.addClassCleanup(temp.cleanup)
+        cls.work = Path(temp.name)
+        root = Path(__file__).resolve().parents[1]
+        for source in root.glob('*.py'):
+            shutil.copy2(source, cls.work)
+        shutil.copy2(root / 'example/fixtures/assets/plot.png', cls.work)
+        cls.out = cls.work / 'input.docx'
+
+    def convert(self, text, *options, success=True):
+        (self.work / 'input.md').write_text(text, encoding='utf-8')
+        result = subprocess.run([sys.executable, 'md2docx.py', 'input.md', *options],
+                                cwd=self.work, capture_output=True, text=True)
+        log = result.stdout + result.stderr
+        self.assertEqual(result.returncode == 0, success, log)
+        with zipfile.ZipFile(self.out) as z:
+            return ET.fromstring(z.read('word/document.xml')), log
+
+    def test_independent_sequences_and_forward_references(self):
+        text = ('如图 7、图 8 和表7 所示，见式（6）。\n\n'
+                '![示意图](plot.png)\n**图 8：系统结构**\n表7: 参数\n图 7：细节\n\n'
+                '图 8 和图 7 对比。另见表 7。\n\n$$x=1 \\tag{6}$$')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                doc, _ = self.convert(text, '--number-captions', '--math-mode', mode, '--strict')
+                paras = list(doc.iter(W + 'p'))
+                titles = [p for p in paras if p.find(W + 'pPr/' + W + 'pStyle[@' + W + 'val="Caption"]') is not None]
+                self.assertEqual([''.join(p.itertext()) for p in titles],
+                                 ['图 1：系统结构', '表1: 参数', '图 2：细节'])
+                self.assertIsNotNone(titles[0].find('.//{*}fldSimple/{*}r/{*}rPr/{*}b'))
+                self.assertIn('如图 2、图 1 和表1 所示，见式（1）。', ''.join(doc.itertext()))
+                self.assertIn('图 1 和图 2 对比。另见表 1。', ''.join(doc.itertext()))
+                commands = [f.get(W + 'instr').split() for f in doc.iter(W + 'fldSimple')]
+                self.assertEqual([c[1] for c in commands if c[0] == 'SEQ'],
+                                 ['Figure', 'Table', 'Figure', 'eqn'])
+                self.assertEqual([c[1] for c in commands if c[0] == 'REF'],
+                                 ['cap_fig_2', 'cap_fig_1', 'cap_tbl_1', 'eq_1',
+                                  'cap_fig_1', 'cap_fig_2', 'cap_tbl_1'])
+
+    def test_literals_and_opt_in(self):
+        text = ('图9：标题\n\n见图9。地图9、图9.1、表9-1和代表9不变。\n\n'
+                r'代码 `图9`，数学 $\text{图9}$，见[原文](https://example.org/图9)。'
+                '\n\n~~~\n表8：代码\n~~~\n\n![图 12：补充](plot.png){#manual}\n\n[查看图 12](#manual)')
+        off, _ = self.convert(text)
+        self.assertIn('见图9。', ''.join(off.itertext()))
+        self.assertFalse(list(off.iter(W + 'fldSimple')))
+        doc, _ = self.convert(text, '--number-captions', '--strict')
+        visible = ''.join(doc.itertext())
+        self.assertIn('见图1。地图9、图9.1、表9-1和代表9不变。', visible)
+        self.assertIn('代码 图9，数学 图9，见原文。', visible)
+        self.assertIn('表8：代码', visible)
+        self.assertIn('查看图 12', visible)
+        with zipfile.ZipFile(self.out) as z:
+            rels = ET.fromstring(z.read('word/_rels/document.xml.rels'))
+            self.assertIn('https://example.org/图9', [r.get('Target') for r in rels])
+
+    def test_shortcut_links_and_images_keep_their_keys(self):
+        text = ('图7：结果\n\n图9：比较\n\n见[图7]、[式（8）]、[图9]和图7。'
+                '\n\n配图![表5]，附图![式（8）](plot.png)。\n\n$$x=1 \\tag{8}$$\n\n'
+                '[图7]: https://example.org/figure7\n[式（8）]: https://example.org/equation8\n'
+                '[表5]: plot.png')
+        doc, _ = self.convert(text, '--number-captions', '--strict')
+        self.assertIn('见图7、式（8）、[图2]和图1。', ''.join(doc.itertext()))
+        self.assertEqual([''.join(link.itertext()) for link in doc.iter(W + 'hyperlink')],
+                         ['图7', '式（8）'])
+        self.assertEqual(len(list(doc.iter(W + 'drawing'))), 2)
+
+    def test_ambiguous_and_missing_references(self):
+        text = '图 7：第一幅\n图 7：第二幅\n\n如图 7 和表 3 所示。'
+        doc, log = self.convert(text, '--number-captions')
+        self.assertIn('重复', log)
+        self.assertIn('找不到表 3', log)
+        self.assertIn('如图 7 和表 3 所示。', ''.join(doc.itertext()))
+        self.assertFalse(any(' REF ' in f.get(W + 'instr', '') for f in doc.iter(W + 'fldSimple')))
+        old = self.out.read_bytes()
+        self.convert(text, '--number-captions', '--strict', success=False)
+        self.assertEqual(self.out.read_bytes(), old)
+
+    def test_verifier_rejects_wrong_reference_and_bookmark(self):
+        self.convert('图7：结果\n图8：分析\n\n见图7。', '--number-captions')
+        subprocess.run([sys.executable, 'pre.py', 'input.md', 'prepared.md', '--number-captions'],
+                       cwd=self.work, check=True, capture_output=True)
+        with zipfile.ZipFile(self.out) as z:
+            parts = {key: z.read(key) for key in z.namelist()}
+        original = parts['word/document.xml']
+        for before, after in ((b' REF cap_fig_1 ', b' REF cap_fig_2 '),
+                              (b'w:name="cap_fig_1"', b'w:name="cap_fig_2"')):
+            with self.subTest(before=before):
+                self.assertIn(before, original)
+                parts['word/document.xml'] = original.replace(before, after, 1)
+                with zipfile.ZipFile(self.out, 'w') as z:
+                    for key, data in parts.items():
+                        z.writestr(key, data)
+                result = subprocess.run([sys.executable, 'verify.py', 'input.md', 'input.docx',
+                                         '--number-captions', '--prepared-md', 'prepared.md'],
+                                        cwd=self.work, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('[verify] 失败: 图表', result.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

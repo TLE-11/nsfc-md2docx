@@ -1,5 +1,6 @@
 """用 Pandoc 的文档结构提取可见正文，避免把链接地址、代码或注释当成正文。"""
 import re
+from collections import Counter
 from xml.etree import ElementTree as ET
 
 import pre
@@ -9,13 +10,26 @@ W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
 M = '{http://schemas.openxmlformats.org/officeDocument/2006/math}'
 
 
-def markdown_model(text):
+def markdown_model(text, bibliography=None, csl=None, number='all', number_captions=False):
     model = {'block': 0, 'inline': 0, 'tag': 0, 'images': 0,
              'wiki_images': 0, 'ampersands': 0, 'links': 0, 'notes': 0, 'angles': []}
-    # 只规整数学块的空行和容器前缀，不使用转换器的编号、字体或正文改写。
-    text = pre.map_math(text, lambda s: '$$' + pre.compact_math(s) + '$$',
-                        lambda s: '$' + s + '$')
+    labels = Counter()
+
+    def display(body):
+        value = pre.compact_math(body)
+        labels.update(pre.equation_labels(value))
+        return '$$' + value + '$$'
+
+    text = pre.map_math(text, display, lambda s: '$' + s + '$')
+    # 中文符号标签不是可见正文。缺失、重复或禁用编号时，成品仍应保留原文。
+    if labels and number != 'none':
+        def skip_resolved(m):
+            return 'EQREF' if m['key'] and labels[m['key'].strip()] == 1 else m.group()
+        text = pre.map_references(text, pre.REF_RE, skip_resolved)
     text = pre.separate_figures(text)
+    if number_captions:
+        import captions
+        text = captions.separate_titles(text)
 
     def skip_wiki_image(match):
         model['wiki_images'] += 1
@@ -38,7 +52,7 @@ def markdown_model(text):
         if kind == 'Math':
             display = content[0]['t'] == 'DisplayMath'
             model['block' if display else 'inline'] += 1
-            model['tag'] += int(display and bool(pre.TAG_RE.search(content[1])))
+            model['tag'] += int(display and bool(pre.TAG_RE.search(content[1]) or pre.equation_labels(content[1])))
             model['ampersands'] += len(re.findall(r'(?<!\\)(?:\\\\)*\\&', content[1]))
             return ''
         if kind == 'Image':
@@ -51,7 +65,7 @@ def markdown_model(text):
             model['notes'] += 1
         return visit(content)
 
-    model['text'] = visit(parse_markdown(text)['blocks'])
+    model['text'] = visit(parse_markdown(text, bibliography, csl, quiet=True)['blocks'])
     return model
 
 

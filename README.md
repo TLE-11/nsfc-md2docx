@@ -79,21 +79,44 @@ python3 md2docx.py proposal.md --fonts macos --pdf       # render a PDF preview 
 | Option | Description |
 |---|---|
 | `--math-mode omml\|latex` | Equation form. Default `omml` |
-| `--number all\|tag\|none` | Which display equations get a number. Default `all` |
+| `--number all\|tag\|none` | Number all display equations (default), only those with `\tag` or `\label`, or none |
 | `--number-style plain\|chapter` | `(1)(2)…` or `(2-1)(3-1)…`. Default `plain` |
 | `--fonts windows\|macos` | Font preset for the style template. Default `windows` (SimSun/SimHei/KaiTi, for submission); `macos` uses Songti SC etc. for local preview |
 | `--assets DIR…` | Directories searched for image attachments (e.g. an Obsidian vault) |
-| `--reference FILE` | Use a custom DOCX template. Missing equation styles are added to the output only. |
+| `--reference FILE` | Reuse DOCX styles and page settings. The template body is omitted. |
+| `--template FILE` | Insert the document at the template's `{{正文}}` paragraph and keep surrounding content. Mutually exclusive with `--reference`. |
+| `--strict` | Stop on missing images, figure placeholders, ambiguous numbering or unresolved references. |
+| `--number-captions` | Number Chinese figure and table captions separately and update references in the text. |
+| `--bibliography FILE` | Resolve citations and generate a bibliography with Pandoc's built-in citeproc. |
+| `--csl FILE` | Choose a citation and bibliography style. Requires `--bibliography`. |
 | `--pdf` | Additionally render a PDF via LibreOffice for visual inspection |
 | `--keep-temp` | Keep intermediate files for troubleshooting |
 
 ## Try it in one minute
 
-The repo ships a sample that deliberately triggers every known trap:
+The first sample includes an intentionally unresolved reference. The second is a complete example with a small fictional bibliography.
 
 ```bash
 python3 md2docx.py example/sample.md -o /tmp/sample.docx
+python3 md2docx.py example/submission.md -o /tmp/submission.docx --strict --number-captions --bibliography example/refs.bib
 ```
+
+### Preparing a submission
+
+- Put each caption on its own line, e.g. `图 7：Overview` or `表 3: Results`. Refer to each item by its original number, as in `图 7、图 9 和表 3`. With `--number-captions`, the [sample](example/submission.md) produces figures 1 and 2 and table 1, using Word SEQ and REF fields. Chapter numbers such as `图 2.1` and `表 3-2` stay unchanged.
+- In `$$H = W h/w \label{eq:height} \tag{7}$$`, the tag is optional. Both `\eqref{eq:height}` and the number in `式（7）` refer to the same equation. Use `\ref{eq:height}` for the number alone. Forward references work. `--number none` leaves references as plain text.
+- Set an Obsidian embed's width in pixels with `![[plot.png|80]]` to keep its aspect ratio. Use `![[plot.png|120x90]]` to set both dimensions. Text aliases leave the size unchanged.
+- Cite with `[@size]` or `\cite{size,unit}`. With `--bibliography refs.bib`, citeproc lists the cited entries under the final heading or adds `参考文献`. The default style uses author and year. Supply `--csl numeric.csl` for a custom style. In LaTeX mode, use inline math in bibliography entries.
+
+Drafts can include missing Obsidian images, `【图占位…】` placeholders and unresolved references. `--strict` rejects these, duplicate equation labels or tags, citations without a bibliography, and citeproc warnings. Caption checks require `--number-captions`. If these checks fail, existing DOCX and PDF files stay intact.
+
+To keep a cover page, fixed text, tables, headers and footers, put `{{正文}}` in a single paragraph outside tables and text boxes. Use the marker exactly once, with no other content or section break in the paragraph.
+
+```bash
+python3 md2docx.py proposal.md -o result.docx --template form.docx --strict --number-captions --bibliography refs.bib
+```
+
+The converter checks the generated text before inserting it into the template. Review fixed content and final page layout separately. All sections must have the same usable page dimensions. The converter rejects templates with footnotes, endnotes, comments or bookmark names that conflict with the generated document. The original template stays intact.
 
 ## Regression tests
 
@@ -102,8 +125,8 @@ python3 md2docx.py example/sample.md -o /tmp/sample.docx
 ./example/run_tests.sh my-doc.md       # also runs your own document
 ```
 
-`run_tests.sh` checks process exit codes, then runs conversion regressions and
-`example/test_vba_contract.py` static VBA checks.
+`run_tests.sh` checks process exit codes, then discovers unit tests under
+`example/test_*.py`, including bibliography, caption, template and static VBA checks.
 The conversion regressions independently check equation characters, REF targets, images, tables,
 footnotes, and deliberately damaged outputs. Run it alone with
 `python3 example/test_regressions.py`; inputs are in `example/fixtures/`. Each section
@@ -149,7 +172,8 @@ md ──pre.py──> normalized md ──pandoc──> step1.docx ──post.p
 Inline math accepts `$...$` and `\(...\)`. Display math accepts `$$...$$`, `\[...\]`
 and `\begin{equation}...\end{equation}` (including `equation*`). The `--number`
 option controls numbering. Commands such as `\cite{...}` and `\textbf{...}` in prose
-remain literal text. They do not generate a bibliography or apply LaTeX formatting.
+remain literal text by default. With a bibliography, simple `\cite{key1,key2}`
+commands are supported. Commands with optional arguments are outside this syntax.
 
 Escaped numeric citations after text, such as `文献\[1\]` and `文献\[2-4\]`, remain
 in the paragraph. For a numeric display equation, put `\[1\]` on its own line or
@@ -217,7 +241,7 @@ Checks:
   link destinations excluded) — catches swallowed paragraphs
 - visible angle-bracket text, hyperlinks, footnote references and REF field targets, counts and cached values
 - image counts and missing Obsidian image names and occurrences. The pipeline also follows image relationships and compares embedded PNG, JPEG and GIF files from Obsidian links with the original files by SHA-256
-- equation-number continuity; `\tag` count matches the number of numbered equations
+- equation-number continuity and counts for the selected numbering mode, plus caption bookmarks, targets and displayed numbers when caption numbering is enabled
 - no leftover internal markers, no leaked Markdown syntax, no unprocessed alignment markers; literal `\&` characters are preserved
 - OOXML structure: table cells must contain a paragraph; adjacent tables must not
   be glued together

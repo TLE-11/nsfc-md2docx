@@ -48,28 +48,56 @@ python3 md2docx.py 本子.md --fonts macos --pdf       # 本机渲染 PDF 预览
 | 选项 | 说明 |
 |---|---|
 | `--math-mode omml\|latex` | 公式形态。默认 omml |
-| `--number all\|tag\|none` | 行间公式右编号范围。默认 all（所有行间公式都编号） |
+| `--number all\|tag\|none` | 默认给所有行间公式编号。`tag` 只给带 `\tag` 或 `\label` 的公式编号，`none` 关闭编号及公式引用转换 |
 | `--number-style plain\|chapter` | `(1)(2)...` 还是 `(2-1)(3-1)...`。默认 plain |
 | `--fonts windows\|macos` | 样式模板字体档位。默认 windows（出稿用） |
 | `--assets 目录...` | 图片附件搜索目录（Obsidian 附件目录） |
-| `--reference 文件` | 使用自己的 DOCX 模板，仅在成品中补齐用到的公式样式 |
+| `--reference 文件` | 复用 DOCX 的样式与页面设置，不复制正文 |
+| `--template 文件` | 保留模板固定内容，将文稿插入 `{{正文}}` 所在段落。与 `--reference` 二选一 |
+| `--strict` | 交稿前检查缺图、图占位、重复编号和未解决的引用 |
+| `--number-captions` | 给图、表各自连续编号，并更新正文中的图表引用 |
+| `--bibliography 文件` | 用 Pandoc 内置的 citeproc 处理引文并生成参考文献，如 `refs.bib` |
+| `--csl 文件` | 配合 `--bibliography` 指定引文与书目格式，如 `numeric.csl` |
 | `--pdf` | 额外用 LibreOffice 渲染 PDF 便于肉眼检查 |
 | `--keep-temp` | 保留中间文件便于排查 |
 
 依赖只有 Python 3 标准库 + pandoc，不需要装任何 Python 第三方包。
 
-输出路径与源稿或模板重合时，程序会停止。比如使用同目录的 `申请书.md` 和
+输出路径与源稿、模板、文献库或 CSL 文件重合时，程序会停止。比如使用同目录的 `申请书.md` 和
 `申请书.docx` 模板时，请用 `-o 申请书-成品.docx` 指定其他文件名。
 已有模板样式会保留。若所需样式的类型冲突，或 LaTeX 模式下 `MathSource` 的名称
 与 VBA 查找规则不符，转换会报错并保留原文件。
 
 ## 试一下
 
-仓库自带一份样例，刻意覆盖了下面所有已知陷阱：
+第一条命令转换带有故意悬空引用的回归样稿。第二条可直接试用交稿检查、图表编号、公式标签、图片缩放和参考文献。
 
 ```bash
 python3 md2docx.py example/sample.md -o /tmp/sample.docx
+python3 md2docx.py example/submission.md -o /tmp/submission.docx --strict --number-captions --bibliography example/refs.bib
 ```
+
+### 准备交稿
+
+在 [样稿](example/submission.md) 里，图 7 和图 9 变成图 1 和图 2，表 3 变成表 1。正文和表格中的引用会跟着变。
+
+- **题注**独占一行，写成 `图 7：流程图` 或 `表 3: 参数`。正文逐项写 `见图 7、图 9 和表 3`。开启 `--number-captions` 后，整数编号生成 Word 的 SEQ 和 REF 域。`图 2.1`、`表 3-2` 保持原样。默认保留手工编号。
+- **公式**写成 `$$H = W h/w \label{eq:height} \tag{7}$$`。正文中的 `式\eqref{eq:height}` 和 `式（7）` 都指向该公式，`\ref{eq:height}` 只显示数字，不带括号。标签可以单独用，也可以先引用再定义。
+- **图片**用 `![[plot.png|80]]` 指定宽度并保持比例，用 `![[plot.png|120x90]]` 同时指定宽高。单位为像素。非数字别名不设置尺寸。
+- **文献**写 `[@size]` 或 `\cite{size,unit}`。指定 `--bibliography` 后默认按作者和年份显示，可用 `--csl` 改成数字等样式。只收录引用过的条目。文末已有独立标题时沿用该标题，否则添加“参考文献”。LaTeX 模式下文献条目内请用行内公式。
+
+草稿模式会保留缺失的 Obsidian 图片占位和无法匹配的引用。`--strict` 遇到这些问题、`【图占位…】`、重复的公式标签或编号、缺少文献库的引文、citeproc 警告时停止转换，保留已有的 DOCX 和 PDF。图表引用检查需同时开启 `--number-captions`。这些检查针对源稿，模板里的固定文字和最终版面仍需人工核对。
+
+### 把文稿填入现有 Word 模板
+
+在模板正文区单独新建一段，输入唯一的 `{{正文}}`。标记须放在表格、文本框之外，所在段落不能带图片或分节符。
+
+```bash
+python3 md2docx.py 本子.md -o 成品.docx --template 申请书.docx --strict --number-captions --bibliography refs.bib
+```
+
+程序先校验文稿，再插入模板。封面、固定段落、表格和页眉页脚会保留，原模板不会被改写。
+模板各节的版心尺寸须一致。若模板固定内容含脚注、尾注、批注，或书签与文稿重名，程序会停止并提示原因。
 
 ## 回归测试
 
@@ -78,7 +106,7 @@ python3 md2docx.py example/sample.md -o /tmp/sample.docx
 ./example/run_tests.sh 我的本子.md        # 顺带测自己的文档
 ```
 
-按转换命令退出码判断成功，随后运行 `example/test_regressions.py` 和 VBA 静态契约检查 `example/test_vba_contract.py`。
+按转换命令退出码判断成功，随后自动发现并运行 `example/test_*.py` 中的单元测试，包含参考文献、图表、模板填充和 VBA 静态契约检查。
 场景测试独立断言公式字符、REF 目标、图片数量、表格结构和脚注内容，并通过故意破坏产物验证校验器会拒绝错误。
 可单独运行 `python3 example/test_regressions.py`；最小复现输入位于 `example/fixtures/`。`example/sample.md` 每个小节末尾用
 HTML 注释标了它专门触发哪个陷阱，改动时请保留那些结构。
@@ -119,7 +147,7 @@ md ──pre.py──> 规整后的 md ──pandoc──> step1.docx ──post
 正文文字后面的 `文献\[1\]`、`文献\[2-4\]` 会保留为文献编号。纯数字公式可将
 `\[1\]` 单独写一行，或使用 `$$1$$`。正文支持 `p<α 且 z>0` 这样的比较条件，
 复杂表达式建议用 `$...$` 标明数学范围。
-正文中的 `\cite{...}`、`\textbf{...}` 等命令按原文保留，不生成参考文献或套用 LaTeX 样式。
+默认保留正文中的 `\cite{...}`、`\textbf{...}` 等命令。启用文献库时会解析简单的 `\cite{键1,键2}`，带可选参数的命令不在支持范围内。
 
 | 问题 | 说明 |
 |---|---|
@@ -170,7 +198,7 @@ md ──pre.py──> 规整后的 md ──pandoc──> step1.docx ──post
 - docx 包内所有 XML 格式合法
 - **公式数量**：源文件数出来的块公式 / 行内公式数，与 docx 里实际数量必须一致
 - **中文正文逐字比对**（由 Pandoc 文档结构提取可见正文，按阅读顺序展开脚注，排除代码、公式和链接地址），检出被吞的段落
-- 公式编号连续性、带 `\tag` 的公式数量与编号数量一致
+- 公式编号连续性和当前编号范围下的公式数量，开启图表编号时还会核对题注书签、引用目标和显示值
 - 正文中识别出的尖括号文本、超链接和脚注引用是否缺失，REF 域的目标、数量及显示值是否与公式编号一致
 - 图片数量和 Obsidian 缺图占位的文件名及出现次数。流水线还会按图片关系核对 Obsidian 引用的 PNG、JPEG 和 GIF 与原图的 SHA-256，防止文件名中的 `%20` 等字符导致插错图
 - 无残留内部标记、无泄漏的 markdown 语法、无未处理的对齐符，并检查字面量 `\&` 未丢失

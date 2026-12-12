@@ -75,6 +75,9 @@ def main():
     ap.add_argument('--number', default='all', choices=['all', 'tag', 'none'])
     ap.add_argument('--prepared-md', help='预处理 Markdown，用于核对已解析图片及引用')
     ap.add_argument('--pre-report', help='预处理报告，用于核对 Obsidian 图片内容')
+    ap.add_argument('--number-captions', action='store_true')
+    ap.add_argument('--bibliography')
+    ap.add_argument('--csl')
     a = ap.parse_args()
     _console_safe()
 
@@ -84,7 +87,7 @@ def main():
     # ---- 源文件侧清点（先规整数学块，再用 Pandoc 文档结构计数）----
     # utf-8-sig 与 pre.py 口径一致，否则带 BOM 时两侧首行标题判定不一致
     raw = open(a.src_md, encoding='utf-8-sig').read()
-    source = markdown_model(raw)
+    source = markdown_model(raw, a.bibliography, a.csl, a.number, a.number_captions)
     n_block, n_inline, n_tag = source['block'], source['inline'], source['tag']
 
     z = zipfile.ZipFile(a.out_docx)
@@ -240,11 +243,14 @@ def main():
     expected_missing = missing_images
     if a.prepared_md:
         prepared = open(a.prepared_md, encoding='utf-8').read()
+        if a.number_captions:
+            import captions
+            fail.extend(captions.verify(prepared, parts))
         expected_missing = [post.missing_name(m) for m in post.MISSING_IMAGE.finditer(prepared)]
         if sorted(expected_missing) != sorted(missing_images):
             fail.append('缺图占位的文件名或数量不符: 预期 %d 处 -> 产出 %d 处'
                         % (len(expected_missing), len(missing_images)))
-        expected_refs = re.findall(r'⟦EQREF:(eq_\d+)\\?\|([^⟧]+)⟧', prepared)
+        expected_refs = re.findall(r'⟦EQREFN?:(eq_\d+)\\?\|([^⟧]+)⟧', prepared)
         if sorted(expected_refs) != sorted(actual_refs):
             fail.append('REF 引用目标、数量或缓存值与预处理结果不符')
     expected_images = source['images'] + max(0, source['wiki_images'] - len(expected_missing))
@@ -280,9 +286,12 @@ def main():
         warn.append('存在直接相邻的表格，Word 会把它们合并成一个')
 
     # ---- 输出 ----
-    print('[verify] 块公式 %d/%d  行内公式 %d/%d  右编号 %d/%d  REF引用 %d  汉字 %d/%d'
+    print('[verify] 块公式 %d/%d  行内公式 %d/%d  右编号 %d/%d  公式引用 %d  汉字 %d/%d'
           % (got_block, n_block, got_inline, n_inline, len(nums), want,
              len(refs), len(y), len(x)))
+    if a.number_captions:
+        print('[verify] 自动编号的图 %d  表 %d  图表引用 %d'
+              % (s.count(' SEQ Figure '), s.count(' SEQ Table '), s.count(' REF cap_')))
     for w in warn:
         print('[verify] 注意: %s' % w)
     if fail:

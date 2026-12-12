@@ -269,10 +269,15 @@ def fix_font_cmds(m, stats):
 # --------------------------------------------------------------- 2. \tag 提取
 
 TAG_RE = re.compile(r'(?<!\\)((?:\\\\)*)\\tag\{([^}]*)\}')
+LABEL_RE = re.compile(r'(?<!\\)((?:\\\\)*)\\label[ \t]*\{([^{}\n]+)\}')
+
+
+def equation_labels(body):
+    return [key.strip() for _, key in LABEL_RE.findall(body) if key.strip()]
 # ------------------------------------------------------------------ 主处理流程
 
 def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
-            number='all', number_style='plain', source_dir=None):
+            number='all', number_style='plain', source_dir=None, number_captions=False):
     """math_mode:
          omml  —— 公式交给 pandoc 编译成 Word 原生公式对象（默认）
          latex —— 公式保留 LaTeX 源码，作为带样式的文本落到 docx 里，
@@ -281,12 +286,15 @@ def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
                   由更强的解析器处理；代价是必须装对应软件才能变成公式。
     """
     latex_mode = (math_mode == 'latex')
+    equations = []
 
     # --- 2: 块公式里摘 \tag ---------------------------------
     def on_block(body):
         body = strip_math_comments(body)
         tags = [tag.strip() for _, tag in TAG_RE.findall(body)]
+        labels = equation_labels(body)
         body = TAG_RE.sub(r'\1', body)
+        body = LABEL_RE.sub(r'\1', body)
         # 块公式内部的空行会在 markdown 层断段，导致 pandoc 拿不到闭合的 $$，
         # 整个公式被静默吞掉（只剩两个孤立的 $$）。空行在 LaTeX 数学里无意义，直接压掉。
         # 先去掉首尾空白（摘掉 \tag 常留下尾部空行，那种无害），再统计真正危险的内部空行。
@@ -297,13 +305,10 @@ def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
         body = fix_font_cmds(body, stats)
         body = body.strip()
 
-        marks = ''
-        # 每个块公式都打一个占位标记，原有 \tag 号记在里面（没有就留空）。
-        # 最终编号在后面的编号扫描里统一分配，这样才能给所有行间公式编号，
-        # 同时保留 旧tag号 -> 新编号 的映射用于回改正文里的"式（n）"。
-        if tags:
-            stats['tags'] += len(tags)
-        marks += '⟦EQ:' + (tags[-1] if tags else '') + '⟧'
+        # 只在占位中携带索引，标签里的下划线等不应参与 Markdown 解析。
+        marks = '⟦EQ:%d⟧' % len(equations)
+        equations.append((tags[-1] if tags else '', labels))
+        stats['tags'] += len(tags)
 
         stats['math_blocks'] += 1
         if latex_mode:
@@ -349,7 +354,8 @@ def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
         return img_index.get(name)
 
     def on_wikiimg(m):
-        name = m.group(1).split('|')[0].strip()
+        name, _, size = m.group(1).partition('|')
+        name = name.strip()
         path = resolve(name)
         if path:
             stats['img_found'] += 1
@@ -361,7 +367,13 @@ def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
                 hashes = stats.setdefault('image_hashes', {})
                 if url not in hashes:
                     hashes[url] = hashlib.sha256(image.read_bytes()).hexdigest()
-            return '![](<%s>)' % url
+            # Obsidian 的数值单位是像素，非尺寸的别名沿用原来的处理方式。
+            dimensions = re.fullmatch(r'([1-9][0-9]*)(?:\s*[xX×]\s*([1-9][0-9]*))?', size.strip())
+            attrs = ''
+            if dimensions:
+                width, height = dimensions.groups()
+                attrs = '{width=%spx%s}' % (width, ' height=%spx' % height if height else '')
+            return '![](<%s>)%s' % (url, attrs)
         stats['img_missing'].append(name)
         # 纯 ASCII 令牌避免文件名被 Markdown 格式化，或在中西文交界处拆成多个 run。
         return '⟦MISSINGIMGX:%s⟧' % name.encode('utf-8').hex()
@@ -410,13 +422,16 @@ def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
     text = '\n'.join(fixed)
 
     # --- 8: 公式编号分配 + 正文交叉引用回改 ------------------------------
-    text = assign_numbers(text, stats, number, number_style)
+    text = assign_numbers(text, stats, equations, number, number_style)
+    if number_captions:
+        import captions
+        text = captions.prepare(text, stats)
     return text
 
 
 # ------------------------------------------------- 8. 编号分配与交叉引用
 
-EQ_MARK = re.compile(r'⟦EQ:([^⟧]*)⟧')
+EQ_MARK = re.compile(r'⟦EQ:(\d+)⟧')
 H1_NUM = re.compile(r'^#\s+(?:(\d+)|第\s*(\d+|[一二三四五六七八九]?十[一二三四五六七八九]?'
                     r'|[零一二三四五六七八九])\s*章)')
 
@@ -438,28 +453,55 @@ REF_SPACE = r'[^\S\n]*(?:\n[^\S\n]*)?'
 REF_ID = r'\d+(?:-\d+)?'
 REF_NUMBER = r'[（(]' + REF_SPACE + '(' + REF_ID + r'|\*\*' + REF_ID + r'\*\*)' + REF_SPACE + r'[)）]'
 REF_ITEM = r'(?:' + REF_NUMBER + r'|\*\*' + REF_NUMBER + r'\*\*)'
-REF_RE = re.compile(
-    # 先跳过数学、内部标记和链接目标。脚注定义「[^1]: ...」仍属于正文。
+LINK_DEFINITION = re.compile(r'^ {0,3}\[(?!\^)([^\]\n]+)\]:[ \t]*\S+', re.M)
+REF_LITERAL = (
+    # 跳过数学、内部标记、链接和图片。脚注定义「[^1]: ...」仍属于正文。
     r'(?P<literal>(?s:' + MATH.pattern + ')'
     + r'|⟦[^⟧]*⟧|\]\((?:[^()\n]|\([^()\n]*\))*\)|<https?://[^>\n]+>'
-      r'|^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*\S+)'
+      r'|!?\[[^\]\n]*\]\[[^\]\n]*\]|!?\[[^\]\n]*(?=\]\()'
+    + '|' + LINK_DEFINITION.pattern + r'|\[(?P<shortcut>[^\[\]\n]+)\])')
+REF_RE = re.compile(
+    REF_LITERAL
+    + r'|(?<!\\)\\(?P<command>eqref|ref)[ \t]*\{(?P<key>[^{}\n]+)\}'
     # 保留「式」「公式」「等式」等引用，排除「方式」「模式」「形式」等普通用词。
     + r'|(?<![方模形样格范款仪])式' + REF_SPACE + REF_ITEM
     + r'(?:' + REF_SPACE + r'[—–－\-至~～、，,和及与或]' + REF_SPACE + REF_ITEM + r')*',
     re.M)
 
 
-def assign_numbers(text, stats, number='all', style='plain'):
+def map_references(text, pattern, replace):
+    """[图7] 有链接定义时保留原键，普通方括号内的文字照常更新。"""
+    def normalize(key):
+        return ' '.join(key.casefold().split())
+
+    chunks = split_code(text)
+    keys = {normalize(m[1]) for code, chunk in chunks if not code
+            for m in LINK_DEFINITION.finditer(chunk)}
+
+    def rewrite(m):
+        key = m['shortcut']
+        if key is not None and normalize(key) not in keys:
+            return '[' + pattern.sub(replace, key) + ']'
+        return replace(m)
+
+    return ''.join(chunk if code else pattern.sub(rewrite, chunk) for code, chunk in chunks)
+
+
+def assign_numbers(text, stats, equations, number='all', style='plain'):
     """给块公式分配最终编号，并把正文里的"式（旧号）"改写成指向新编号的引用标记。
 
-    number: all=所有行间公式都编号 / tag=只给原来有 \tag 的编号 / none=不编号
+    number: all=所有行间公式都编号 / tag=只给带 \tag 或 \label 的公式编号 / none=不编号
     style : plain=全文连续 (1)(2)... / chapter=按一级标题分章 (2-1)(3-1)...
     """
-    if number == 'none':
-        stats['eq_numbered'] = 0
-        return EQ_MARK.sub('', text)
-
     tag2num = {}          # 旧 \tag 号 -> 新编号文本
+    label2num = {}        # \label 与数字标签分开，允许两者同时出现
+
+    def register(index, key, target, duplicates):
+        if key in index:
+            stats.setdefault(duplicates, []).append(key)
+            target = None  # 有歧义时保留原文，不猜测目标
+        index[key] = target
+
     seq_global = 0
     seq_chapter = 0
     chapter = None
@@ -476,9 +518,9 @@ def assign_numbers(text, stats, number='all', style='plain'):
 
         def on_mark(m):
             nonlocal seq_global, seq_chapter
-            origtag = m.group(1)
-            if number == 'tag' and not origtag:
-                return ''                      # 该公式不编号
+            origtag, labels = equations[int(m.group(1))]
+            if number == 'none' or (number == 'tag' and not (origtag or labels)):
+                return ''
             seq_global += 1
             seq_chapter += 1
             if style == 'chapter' and chapter:
@@ -487,11 +529,9 @@ def assign_numbers(text, stats, number='all', style='plain'):
                 num = str(seq_global)
             bmk = 'eq_%d' % seq_global
             if origtag:
-                if origtag in tag2num:
-                    stats['dup_tags'].append(origtag)
-                    tag2num[origtag] = None  # 无法唯一定位，不能默认指向最后一个公式
-                else:
-                    tag2num[origtag] = (num, bmk)
+                register(tag2num, origtag, (num, bmk), 'dup_tags')
+            for key in labels:
+                register(label2num, key, (num, bmk), 'dup_labels')
             return '⟦EQNO:%s\\|%s\\|%d⟧' % (num, bmk, seq_global)
 
         out_lines.append(EQ_MARK.sub(on_mark, ln))
@@ -504,6 +544,17 @@ def assign_numbers(text, stats, number='all', style='plain'):
     def on_ref(m):
         if m.group('literal'):
             return m.group(0)
+        if m.group('key'):
+            key = m.group('key').strip()
+            if key not in label2num:
+                stats['ref_unresolved'].append(m.group())
+            elif label2num[key]:
+                num, bmk = label2num[key]
+                stats['ref_remapped'] += 1
+                # \ref 只显示编号，\eqref 带全角括号。
+                kind = 'EQREFN' if m.group('command') == 'ref' else 'EQREF'
+                return '⟦%s:%s\\|%s⟧' % (kind, bmk, num)
+            return m.group()
 
         def replace_number(part):
             old = part.group(1).strip('*')
@@ -519,8 +570,7 @@ def assign_numbers(text, stats, number='all', style='plain'):
         return re.sub(REF_NUMBER, replace_number, m.group(0))
 
     # 代码区里的"式（n）"是字面文字，不能改成 REF 域
-    text = map_noncode(text, lambda s: REF_RE.sub(on_ref, s))
-    return text
+    return map_references(text, REF_RE, on_ref)
 
 
 def main():
@@ -529,11 +579,12 @@ def main():
     ap.add_argument('dst')
     ap.add_argument('--assets', nargs='*', default=[])
     ap.add_argument('--report')
+    ap.add_argument('--number-captions', action='store_true')
     ap.add_argument('--math-mode', choices=['omml', 'latex'], default='omml',
                     help='omml=Word 原生公式(默认); latex=保留 LaTeX 源码待 MathType/AxMath 批量转换')
     ap.add_argument('--math-json', help='latex 模式下公式源码的落盘位置')
     ap.add_argument('--number', choices=['all', 'tag', 'none'], default='all',
-                    help='all=所有行间公式右编号(默认); tag=只给原有 \\tag 的编号; none=不编号')
+                    help='all=所有行间公式右编号(默认); tag=只给带 \\tag 或 \\label 的公式编号; none=不编号')
     ap.add_argument('--number-style', choices=['plain', 'chapter'], default='plain',
                     help='plain=全文连续(1)(2)...; chapter=按章 (2-1)(3-1)...')
     a = ap.parse_args()
@@ -550,7 +601,8 @@ def main():
     # 匹配不上行首正则——chapter 模式下第一章公式编号静默回退成全局序号
     text = open(a.src, encoding='utf-8-sig').read()
     out = process(text, a.assets, stats, a.math_mode, math_sink,
-                  a.number, a.number_style, source_dir=os.path.dirname(os.path.abspath(a.src)))
+                  a.number, a.number_style, source_dir=os.path.dirname(os.path.abspath(a.src)),
+                  number_captions=a.number_captions)
     open(a.dst, 'w', encoding='utf-8').write(out)
 
     if a.math_mode == 'latex':
@@ -562,12 +614,16 @@ def main():
     print('[pre] 字体命令修正 %d 处（未配对 %d）' % (stats['font_fixed'], stats['font_unbalanced']))
     print('[pre] 行间公式编号 %d 个（源文件原有 \\tag %d 个，其余为新增）'
           % (stats['eq_numbered'], stats['tags']))
-    print('[pre] 正文引用回改 %d 处' % stats['ref_remapped'])
+    print('[pre] 更新公式引用 %d 处' % stats['ref_remapped'])
+    for warning in stats.get('caption_warnings', []):
+        print('[pre] 注意：' + warning)
     if stats['ref_unresolved']:
-        print('[pre] 注意：%d 处引用对不上任何原有 \\tag，已原样保留（源文件本身可能悬空）：%s'
+        print('[pre] 注意：%d 处公式引用无对应编号，已原样保留：%s'
               % (len(stats['ref_unresolved']), '、'.join(stats['ref_unresolved'])))
     if stats['dup_tags']:
         print('[pre] 注意：源文件里重复的 \\tag 号 %s，相应引用保留原文' % '、'.join(stats['dup_tags']))
+    if stats.get('dup_labels'):
+        print('[pre] 注意：重复的 \\label %s，相应引用保留原文' % '、'.join(stats['dup_labels']))
     print('[pre] 图片解析成功 %d 张，缺失 %d 张 %s'
           % (stats['img_found'], len(stats['img_missing']), stats['img_missing'] or ''))
     if stats['assets_bad']:
