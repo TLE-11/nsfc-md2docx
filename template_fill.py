@@ -109,16 +109,22 @@ def _separate_ids(body, generated):
             node.setAttribute('id', str(highest))
 
 
-def _lists(template, candidate, body, styles, changes):
-    """固定段落可直接指定编号，也可以从段落样式及其基样式继承。"""
+def _paragraph_styles(body, styles):
+    """从正文段落使用的样式查到基样式，每个样式只访问一次。"""
     by_id = {s.getAttributeNS(W, 'styleId'): s for s in _word(styles, 'style')}
     pending = [s.getAttributeNS(W, 'val') for s in _word(body, 'pStyle')]
-    refs = list(_word(body, 'numId'))
     while pending:
         style = by_id.pop(pending.pop(), None)
         if style is not None:
-            refs.extend(_word(style, 'numId'))
+            yield style
             pending.extend(s.getAttributeNS(W, 'val') for s in _word(style, 'basedOn'))
+
+
+def _lists(template, candidate, body, styles, changes):
+    """固定段落可直接指定编号，也可以从段落样式及其基样式继承。"""
+    refs = list(_word(body, 'numId'))
+    for style in _paragraph_styles(body, styles):
+        refs.extend(_word(style, 'numId'))
     refs = [n for n in refs if n.getAttributeNS(W, 'val') != '0']
     if not refs:
         return
@@ -149,6 +155,42 @@ def _lists(template, candidate, body, styles, changes):
         changes['word/styles.xml'] = styles.toxml(encoding='utf-8')
 
 
+def _preserve_page_break(marker, generated, styles):
+    """沿用插入位置的段前分页。标题书签不是正文的首个排版块。"""
+    breaks = _word(marker, 'pageBreakBefore')
+    if not breaks:
+        for style in _paragraph_styles(marker, styles):
+            breaks = _word(style, 'pageBreakBefore')
+            if breaks:
+                break
+    if not breaks or breaks[0].getAttributeNS(W, 'val').lower() in ('0', 'false', 'off'):
+        return
+    first = next((n for n in generated.childNodes if n.namespaceURI == W
+                  and n.localName in ('p', 'tbl')), None)
+    if first is None:
+        return
+    doc = generated.ownerDocument
+    if first.localName == 'tbl':
+        # 表格没有段前分页属性。用一个最小行高的空段落承接，避免改动单元格。
+        paragraph = doc.createElementNS(W, 'w:p')
+        generated.insertBefore(paragraph, first)
+        props = paragraph.appendChild(doc.createElementNS(W, 'w:pPr'))
+        spacing = props.appendChild(doc.createElementNS(W, 'w:spacing'))
+        for name, value in (('before', '0'), ('after', '0'), ('line', '1'), ('lineRule', 'exact')):
+            spacing.setAttributeNS(W, 'w:' + name, value)
+    else:
+        props = next((n for n in first.childNodes if n.localName == 'pPr'), None)
+        if props is None:
+            props = first.insertBefore(doc.createElementNS(W, 'w:pPr'), first.firstChild)
+    # 保留标题、列表和公式段落的原有属性，按 w:pPr 规定的顺序插入分页。
+    for node in list(props.childNodes):
+        if node.localName == 'pageBreakBefore':
+            props.removeChild(node)
+    before = next((n for n in props.childNodes if n.nodeType == n.ELEMENT_NODE
+                   and n.localName not in ('pStyle', 'keepNext', 'keepLines')), None)
+    props.insertBefore(doc.createElementNS(W, 'w:pageBreakBefore'), before)
+
+
 def _merge(template, candidate):
     doc = minidom.parseString(template.read(DOCUMENT))
     source = minidom.parseString(candidate.read(DOCUMENT))
@@ -165,13 +207,14 @@ def _merge(template, candidate):
         if len(sizes) > 1:
             raise ValueError('模板各节版心尺寸不一致，请统一页面大小与边距')
     _separate_ids(body, generated)
-    # 普通 Word 模板未必含有 Pandoc 的 Compact 样式。LibreOffice 遇到无效
-    # 列表样式时会连同显式序号一起忽略，撤去失效引用即可恢复模板默认样式。
+    # 普通 Word 模板可能没有 FirstParagraph、Compact 等 Pandoc 样式。
+    # LibreOffice 遇到失效引用时还会忽略分页和编号。仅清理生成正文的失效样式。
     styles = minidom.parseString(candidate.read('word/styles.xml'))
-    if not any(s.getAttributeNS(W, 'styleId') == 'Compact' for s in _word(styles, 'style')):
-        for style in _word(generated, 'pStyle'):
-            if style.getAttributeNS(W, 'val') == 'Compact' and _word(style.parentNode, 'numPr'):
-                style.parentNode.removeChild(style)
+    defined = {s.getAttributeNS(W, 'styleId') for s in _word(styles, 'style')}
+    for style in _word(generated, 'pStyle'):
+        if style.getAttributeNS(W, 'val') not in defined:
+            style.parentNode.removeChild(style)
+    _preserve_page_break(marker, generated, styles)
     changes = {RELS: _relationships(template, candidate, body)}
     _lists(template, candidate, body, styles, changes)
     for child in generated.childNodes:

@@ -103,14 +103,20 @@ python3 md2docx.py example/submission.md -o /tmp/submission.docx --strict --numb
 
 ### Preparing a submission
 
-- Put each caption on its own line, e.g. `图 7：Overview` or `表 3: Results`. Refer to each item by its original number, as in `图 7、图 9 和表 3`. With `--number-captions`, the [sample](example/submission.md) produces figures 1 and 2 and table 1, using Word SEQ and REF fields. Chapter numbers such as `图 2.1` and `表 3-2` stay unchanged.
+- Put each caption on its own line, e.g. `图 7：Overview` or `表 3: Results`. With `--number-captions`, the [sample](example/submission.md) produces figures 1 and 2 and table 1, using Word SEQ and REF fields. Grouped references such as `图 7、9`, `表 5 和 6` and `图 7 至 9` update each number. Counts such as `折线图 7 张` and `数据表 5 列` and chapter numbers such as `图 2.1` and `表 3-2` stay unchanged.
 - In `$$H = W h/w \label{eq:height} \tag{7}$$`, the tag is optional. Both `\eqref{eq:height}` and the number in `式（7）` refer to the same equation. Use `\ref{eq:height}` for the number alone. Forward references work. `--number none` leaves references as plain text.
 - Set an Obsidian embed's width in pixels with `![[plot.png|80]]` to keep its aspect ratio. Use `![[plot.png|120x90]]` to set both dimensions. Text aliases leave the size unchanged.
 - Cite with `[@size]` or `\cite{size,unit}`. With `--bibliography refs.bib`, citeproc lists the cited entries under the final heading or adds `参考文献`. The default style uses author and year. Supply `--csl numeric.csl` for a custom style. In LaTeX mode, use inline math in bibliography entries.
 
 Drafts can include missing Obsidian images, `【图占位…】` placeholders and unresolved references. `--strict` rejects these, duplicate equation labels or tags, citations without a bibliography, and citeproc warnings. Caption checks require `--number-captions`. If these checks fail, existing DOCX and PDF files stay intact.
 
-To keep a cover page, fixed text, tables, headers and footers, put `{{正文}}` in a single paragraph outside tables and text boxes. Use the marker exactly once, with no other content or section break in the paragraph.
+Draft mode warns about the following conflicts. Strict mode stops before replacing existing outputs.
+
+- An Obsidian embed matches several distinct files under `--assets`. Use an explicit path such as `![[final/curve.png]]`. A direct match relative to the Markdown file takes priority. Multiple paths to the same file count once.
+- A cited key identifies different entries in the bibliography. Identical parsed entries and unused keys are allowed.
+- A manual image caption duplicates a generated number with `--number-captions`. Keep numbered captions on separate lines and check any ambiguous wording.
+
+To keep a cover page, fixed text, tables, headers and footers, put `{{正文}}` in a single paragraph outside tables and text boxes. Use the marker exactly once, with no other content or section break in the paragraph. To start on a fresh page, set **Page break before** on the marker paragraph or its style, or insert a page break in the preceding paragraph. Direct paragraph settings take precedence over inherited settings.
 
 ```bash
 python3 md2docx.py proposal.md -o result.docx --template form.docx --strict --number-captions --bibliography refs.bib

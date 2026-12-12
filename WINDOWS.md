@@ -36,7 +36,7 @@ md2docx.bat 本子.md -o 成品.docx --template 申请书.docx --strict --number
 
 `md2docx.bat` 只是个壳，等价于 `python md2docx.py ...`。全部选项看 `python md2docx.py --help`。
 
-使用 `--template` 时，请在 Word 模板的正文插入位置单独输入一段 `{{正文}}`，放在表格和文本框外。只需要样式时用 `--reference`。详见[交稿示例与模板要求](README_cn.md#准备交稿)。
+使用 `--template` 时，请在 Word 模板的正文插入位置单独输入一段 `{{正文}}`，放在表格和文本框外。需要让正文从封面下一页开始时，选中这段，在 Word 的“段落 → 换行和分页”中勾选“段前分页”。只需要样式时用 `--reference`。详见[交稿示例与模板要求](README_cn.md#准备交稿)。
 
 Windows 上 `--fonts` 保持默认的 `windows` 就对了（宋体/黑体/楷体本来就在）。
 

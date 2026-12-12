@@ -17,7 +17,9 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
@@ -335,23 +337,38 @@ def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
     # --- 4: Obsidian wikilink 图片 --------------------------------------
     # 一次性建文件名索引：原实现每张图都全目录 os.walk，图多目录大时是 O(图x目录)
     img_index = {}
-    for d in assets_dirs:
+    directories = list(dict.fromkeys(os.path.abspath(d) for d in assets_dirs))
+    for d in directories:
         if not os.path.isdir(d):
             stats['assets_bad'].append(d)
             continue
         for root, _dirs, files in os.walk(d):
             for f in files:
-                img_index.setdefault(f, os.path.join(root, f))
+                img_index.setdefault(f, []).append(os.path.join(root, f))
 
+    @lru_cache(maxsize=None)
     def resolve(name):
-        # 显式路径优先，避免 basename 回退把同名但不同目录的图片换错。
-        for directory in ([source_dir] if source_dir else []) + list(assets_dirs):
-            candidate = os.path.abspath(os.path.join(directory, name))
+        # 源稿所在目录直接命中时无需搜索。指定子目录时不回退到同名文件。
+        if source_dir or os.path.isabs(name):
+            candidate = os.path.abspath(os.path.join(source_dir or '', name))
             if os.path.isfile(candidate):
                 return candidate
-        if '/' in name or '\\' in name:
-            return None
-        return img_index.get(name)
+        candidates = [os.path.abspath(os.path.join(d, name)) for d in directories]
+        if '/' not in name and '\\' not in name:
+            candidates.extend(img_index.get(name, ()))
+        # 草稿仍优先选择附件根目录，再按递归顺序。重叠目录、软硬链接只算一次。
+        distinct = {}
+        for path in dict.fromkeys(candidates):
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                identity = (info.st_dev, info.st_ino) if info.st_ino else os.path.realpath(path)
+                distinct.setdefault(identity, path)
+        if len(distinct) > 1:
+            stats.setdefault('img_ambiguous', {})[name] = list(distinct.values())
+        return next(iter(distinct.values()), None)
 
     def on_wikiimg(m):
         name, _, size = m.group(1).partition('|')
@@ -626,8 +643,11 @@ def main():
         print('[pre] 注意：重复的 \\label %s，相应引用保留原文' % '、'.join(stats['dup_labels']))
     print('[pre] 图片解析成功 %d 张，缺失 %d 张 %s'
           % (stats['img_found'], len(stats['img_missing']), stats['img_missing'] or ''))
+    for name, paths in stats.get('img_ambiguous', {}).items():
+        print('[pre] 注意：图片 %s 匹配多个文件，请在原稿中指定路径。草稿选用 %s' % (name, paths[0]))
+        print('[pre] 其他候选：' + '、'.join(paths[1:]))
     if stats['assets_bad']:
-        print('[pre] 注意：--assets 目录不存在（图片将全部按缺失处理）: %s'
+        print('[pre] 注意：已跳过不存在的 --assets 目录 %s'
               % '、'.join(stats['assets_bad']))
     print('[pre] 图占位 %d 处' % stats['placeholders'])
     print('[pre] 公式内空行压缩 %d 处（否则该公式会被 pandoc 整块吞掉）' % stats['blank_in_math'])

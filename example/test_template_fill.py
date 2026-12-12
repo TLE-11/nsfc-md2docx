@@ -35,10 +35,11 @@ class TemplateTests(unittest.TestCase):
         (cls.work / 'cover.png').write_bytes(cls.cover)
         (cls.work / 'data.png').write_bytes(cls.data)
 
-    def convert(self, template, mode='omml', remove_compact=False, inherit_list=False):
+    def convert(self, template, mode='omml', remove_style=None, inherit_list=False,
+                source='body.md', extra_styles=b''):
         subprocess.run(['pandoc', '-f', 'markdown', '-o', self.template.name],
                        cwd=self.work, check=True, input=template, encoding='utf-8')
-        if remove_compact or inherit_list:
+        if remove_style or inherit_list or extra_styles:
             with ZipFile(self.template) as z:
                 parts = {n: z.read(n) for n in z.namelist()}
             if inherit_list:
@@ -48,17 +49,19 @@ class TemplateTests(unittest.TestCase):
                 parts['word/document.xml'] = re.sub(
                     rb'<w:pPr>(?:(?!</w:pPr>).)*?<w:numPr>.*?</w:numPr>.*?</w:pPr>',
                     b'<w:pPr><w:pStyle w:val="FixedList"/></w:pPr>', xml, flags=re.S)
-                style = (b'<w:style w:type="paragraph" w:styleId="FixedList"><w:name w:val="Fixed List"/>'
-                         b'<w:pPr>' + numbering + b'</w:pPr></w:style>')
+                extra_styles += (b'<w:style w:type="paragraph" w:styleId="FixedList"><w:name w:val="Fixed List"/>'
+                                 b'<w:pPr>' + numbering + b'</w:pPr></w:style>')
+            if extra_styles:
                 parts['word/styles.xml'] = parts['word/styles.xml'].replace(
-                    b'</w:styles>', style + b'</w:styles>')
+                    b'</w:styles>', extra_styles + b'</w:styles>')
             with ZipFile(self.template, 'w') as out:
                 for n, data in parts.items():
-                    if remove_compact and n == 'word/styles.xml':
-                        data = re.sub(rb'<w:style [^>]*w:styleId="Compact".*?</w:style>', b'', data, flags=re.S)
+                    if remove_style and n == 'word/styles.xml':
+                        pattern = rb'<w:style [^>]*w:styleId="' + remove_style.encode() + rb'".*?</w:style>'
+                        data = re.sub(pattern, b'', data, flags=re.S)
                     out.writestr(n, data)
         original = self.template.read_bytes()
-        result = subprocess.run([sys.executable, 'md2docx.py', 'body.md', '--template', self.template.name,
+        result = subprocess.run([sys.executable, 'md2docx.py', source, '--template', self.template.name,
                                  '--math-mode', mode, '-o', self.out.name],
                                 cwd=self.work, capture_output=True, text=True)
         self.assertEqual(self.template.read_bytes(), original)
@@ -106,7 +109,7 @@ class TemplateTests(unittest.TestCase):
         self.assertTrue({inherited, direct} <= {n.get(W + 'numId') for n in nums.iter(W + 'num')})
 
     def test_template_without_pandoc_list_style(self):
-        r = self.convert('{{正文}}', remove_compact=True)
+        r = self.convert('{{正文}}', remove_style='Compact')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         with ZipFile(self.out) as z:
             doc = ET.fromstring(z.read('word/document.xml'))
@@ -115,6 +118,56 @@ class TemplateTests(unittest.TestCase):
         items = [p for p in doc.iter(W + 'pPr') if p.find(W + 'numPr') is not None]
         self.assertEqual(len(items), 1)
         self.assertTrue(all(s.get(W + 'val') in ids for s in items[0].iter(W + 'pStyle')))
+
+    def test_cover_page_break_before_first_block(self):
+        template = ('```{=openxml}\n<w:p><w:r><w:t>封面</w:t></w:r></w:p>'
+                    '<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>{{正文}}</w:t></w:r></w:p>\n```')
+        for text, style in [('正文', 'FirstParagraph'), ('# 标题', 'Heading1'),
+                            ('| 甲 | 乙 |\n|---|---|\n| 一 | 二 |', None)]:
+            with self.subTest(text=text):
+                (self.work / 'insert.md').write_text(text, encoding='utf-8')
+                r = self.convert(template, source='insert.md')
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                with ZipFile(self.out) as z:
+                    body = ET.fromstring(z.read('word/document.xml')).find(W + 'body')
+                blocks = [n for n in body if n.tag in (W + 'p', W + 'tbl')]
+                self.assertEqual(''.join(blocks[0].itertext()), '封面')
+                self.assertEqual(len(list(body.iter(W + 'pageBreakBefore'))), 1)
+                self.assertIsNotNone(blocks[1].find(W + 'pPr/' + W + 'pageBreakBefore'))
+                if style:
+                    self.assertEqual(blocks[1].find(W + 'pPr/' + W + 'pStyle').get(W + 'val'), style)
+                else:
+                    self.assertEqual(blocks[2].tag, W + 'tbl')
+
+    def test_marker_inherits_page_break_unless_explicitly_disabled(self):
+        styles = (b'<w:style w:type="paragraph" w:styleId="NewPage"><w:name w:val="New Page"/>'
+                  b'<w:pPr><w:pageBreakBefore/></w:pPr></w:style>'
+                  b'<w:style w:type="paragraph" w:styleId="BodyStart"><w:name w:val="Body Start"/>'
+                  b'<w:basedOn w:val="NewPage"/></w:style>')
+        (self.work / 'insert.md').write_text('正文', encoding='utf-8')
+        for override, expected in [('', 1), ('<w:pageBreakBefore w:val="0"/>', 0)]:
+            with self.subTest(override=override):
+                template = ('封面\n\n```{=openxml}\n<w:p><w:pPr><w:pStyle w:val="BodyStart"/>'
+                            + override + '</w:pPr><w:r><w:t>{{正文}}</w:t></w:r></w:p>\n```')
+                r = self.convert(template, source='insert.md', extra_styles=styles)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                with ZipFile(self.out) as z:
+                    doc = ET.fromstring(z.read('word/document.xml'))
+                self.assertEqual(len(list(doc.iter(W + 'pageBreakBefore'))), expected)
+
+    def test_manual_page_break_without_first_paragraph_style(self):
+        template = ('```{=openxml}\n<w:p><w:r><w:t>封面</w:t></w:r></w:p>'
+                    '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
+                    '<w:p><w:pPr><w:pageBreakBefore w:val="0"/></w:pPr>'
+                    '<w:r><w:t>{{正文}}</w:t></w:r></w:p>\n```')
+        (self.work / 'insert.md').write_text('正文', encoding='utf-8')
+        r = self.convert(template, remove_style='FirstParagraph', source='insert.md')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with ZipFile(self.out) as z:
+            doc = ET.fromstring(z.read('word/document.xml'))
+        self.assertEqual([br.get(W + 'type') for br in doc.iter(W + 'br')], ['page'])
+        self.assertFalse(list(doc.iter(W + 'pageBreakBefore')))
+        self.assertFalse(any(s.get(W + 'val') == 'FirstParagraph' for s in doc.iter(W + 'pStyle')))
 
     def test_invalid_template_never_replaces_previous_document(self):
         for template, reason in [('无标记', '{{正文}}'), ('封面{{正文}}', '{{正文}}'),

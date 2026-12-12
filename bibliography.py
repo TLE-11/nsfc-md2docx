@@ -18,6 +18,47 @@ def tex_citation(value):
     return {'t': 'Cite', 'c': [citations, [{'t': 'Str', 'c': value}]]}
 
 
+def _cited_keys(node):
+    """只取 Pandoc 已识别的真实引用，跳过代码、注释和未引用的文献。"""
+    if isinstance(node, list):
+        for item in node:
+            yield from _cited_keys(item)
+    elif isinstance(node, dict):
+        if node.get('t') == 'Cite':
+            for citation in node['c'][0]:
+                yield citation['citationId']
+        yield from _cited_keys(node.get('c'))
+
+
+def _conflicting_keys(pandoc, bibliography, blocks):
+    # citeproc 遇到同键文献可能静默覆盖。先用同一解析器取出全部条目，
+    # 让 Pandoc 处理 BibTeX 注释、宏和嵌套花括号，按原始大小写匹配键。
+    path = Path(bibliography).absolute()
+    reader = {'.bib': 'biblatex', '.biblatex': 'biblatex', '.bibtex': 'bibtex',
+              '.json': 'csljson', '.csljson': 'csljson', '.ris': 'ris'}.get(path.suffix.lower())
+    cited = set(_cited_keys(blocks))
+    if not reader or not cited:
+        return []
+    result = subprocess.run([pandoc, '--from', reader, '--to', 'csljson', str(path)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode:
+        raise ValueError('参考文献处理失败：' + result.stderr.decode('utf-8', errors='replace').strip())
+    seen, conflicts = {}, set()
+    for entry in json.loads(result.stdout):
+        key = entry.get('id')
+        if key in cited and seen.setdefault(key, entry) != entry:
+            conflicts.add(key)
+    return sorted(conflicts)
+
+
+def _comment_only(block):
+    # 缩进的 HTML 注释也可能被解析为仅含 RawInline 的段落。
+    nodes = block['c'] if block['t'] == 'Para' else [block]
+    return all(n['t'] in ('Space', 'SoftBreak') or
+               (n['t'] in ('RawBlock', 'RawInline') and n['c'][0] == 'html'
+                and n['c'][1].strip().startswith('<!--')) for n in nodes)
+
+
 def apply_bibliography(document, pandoc, bibliography, csl=None, strict=False, quiet=False):
     """处理已解析的文档，避免二次解析 Markdown 改动公式、链接或内部标记。"""
     cmd = [pandoc, '--from', 'json', '--to', 'json', '--citeproc']
@@ -26,8 +67,19 @@ def apply_bibliography(document, pandoc, bibliography, csl=None, strict=False, q
             if not Path(path).is_file():
                 raise ValueError('%s 找不到文件：%s' % (option, path))
             cmd.extend([option, str(Path(path).absolute())])
-    # 原稿以标题结尾时，citeproc 会直接复用它，避免重复生成“参考文献”。
-    if document['blocks'] and document['blocks'][-1]['t'] != 'Header':
+    if not quiet:
+        conflicts = _conflicting_keys(pandoc, bibliography, document['blocks'])
+        if conflicts:
+            warning = '文献键重复且对应不同条目：' + '、'.join(conflicts)
+            if strict:
+                raise ValueError(warning)
+            print('[pipe] 注意：%s，请核对引用' % warning, file=sys.stderr)
+    # 去掉末尾独占段落的注释，以免重复生成文献标题或在书目前留下空段。
+    blocks = document['blocks'].copy()
+    while blocks and _comment_only(blocks[-1]):
+        blocks.pop()
+    document = dict(document, blocks=blocks)
+    if blocks and blocks[-1]['t'] != 'Header':
         cmd.extend(['--metadata', 'reference-section-title=参考文献'])
     if strict:
         cmd.append('--fail-if-warnings')

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """真实 pandoc 转换回归；独立检查产物，而非只匹配「全部检查通过」。"""
 from base64 import b64decode
+import os
 import re
 from pathlib import Path
 import shutil
@@ -15,6 +16,8 @@ from xml.etree import ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).with_name('fixtures')
+PIXEL = b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/'
+                  'x8AAwMCAO+aBwAAAABJRU5ErkJggg==')
 NS = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main',
       'm': 'http://schemas.openxmlformats.org/officeDocument/2006/math'}
 W = '{%s}' % NS['w']
@@ -373,16 +376,57 @@ class ConversionTests(unittest.TestCase):
 
     def test_wiki_filenames_are_literal(self):
         target = (FIXTURES / 'assets/plot.png').read_bytes()
-        other = b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/'
-                          'x8AAwMCAO+aBwAAAABJRU5ErkJggg==')
         for literal, decoded in [('x%20a.png', 'x a.png'), ('x&amp;b.png', 'x&b.png')]:
             (self.work / literal).write_bytes(target)
-            (self.work / decoded).write_bytes(other)
+            (self.work / decoded).write_bytes(PIXEL)
             for mode in ('omml', 'latex'):
                 with self.subTest(mode=mode, filename=literal):
                     _, parts, _ = self.convert('wiki_literal', mode, text='![[%s]]' % literal)
                     media = [data for path, data in parts.items() if path.startswith('word/media/')]
                     self.assertEqual(media, [target])
+
+    def test_ambiguous_wiki_images_protect_submission(self):
+        assets = self.work / 'curves'
+        current, old = assets / 'final/curve.png', assets / 'archive/curve.png'
+        current.parent.mkdir(parents=True)
+        target = (FIXTURES / 'assets/plot.png').read_bytes()
+        current.write_bytes(target)
+        opts = ['--assets', str(assets)]
+        text = '![[curve.png|80]]'
+        self.convert('curve', text=text, options=opts + ['--strict'])
+        out = self.work / 'curve-omml-all.docx'
+        previous = out.read_bytes()
+        pdf = out.with_suffix('.pdf')
+        pdf.write_bytes(b'previous PDF')
+        old.parent.mkdir()
+        old.write_bytes(PIXEL)
+        _, _, log = self.convert('curve', text=text, options=opts + ['--strict', '--pdf'], success=False)
+        for value in ('同名图片', str(current), str(old)):
+            self.assertIn(value, log)
+        self.assertEqual(out.read_bytes(), previous)
+        self.assertEqual(pdf.read_bytes(), b'previous PDF')
+
+        # 即使附件根目录直接命中，也提示递归候选；草稿保留原有的根目录优先级。
+        _, parts, log = self.convert('curve', text=text, options=opts + [str(current.parent)])
+        self.assertIn('草稿选用 ' + str(current), log)
+        self.assertIn(str(old), log)
+        self.assertEqual([v for k, v in parts.items() if k.startswith('word/media/')], [target])
+        _, parts, _ = self.convert('curve', text='![[final/curve.png]]', options=opts + ['--strict'])
+        self.assertEqual([v for k, v in parts.items() if k.startswith('word/media/')], [target])
+        (self.work / 'curve.png').write_bytes(PIXEL)
+        _, parts, _ = self.convert('curve', text=text, options=opts + ['--strict'])
+        self.assertEqual([v for k, v in parts.items() if k.startswith('word/media/')], [PIXEL])
+
+    def test_overlapping_wiki_roots_and_hard_links_are_one_file(self):
+        assets = self.work / 'overlap'
+        first, second = assets / 'one/shared.png', assets / 'two/shared.png'
+        first.parent.mkdir(parents=True)
+        second.parent.mkdir()
+        first.write_bytes(PIXEL)
+        os.link(first, second)
+        doc, _, _ = self.convert('shared', text='![[shared.png]]\n\n![[shared.png|80]]',
+                                 options=['--assets', str(assets), str(assets), str(first.parent), '--strict'])
+        self.assertEqual(len(doc.findall('.//w:drawing', NS)), 2)
 
     def test_note_image_relationship_and_content(self):
         src = self.work / 'note_image.md'
