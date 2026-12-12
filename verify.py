@@ -38,6 +38,22 @@ def cjk(t):
     return ''.join(c for c in t if '\u4e00' <= c <= '\u9fff')
 
 
+def missing_anchors(parts, template):
+    """汇总正文、脚注和模板保留部分的书签。外部链接的片段不指向本文档。"""
+    rel = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+    names, targets = set(), set()
+    documents = list(parts.values())
+    if template:
+        with zipfile.ZipFile(template) as z:
+            documents.append(z.read('word/document.xml'))
+    for xml in documents:
+        root = ET.fromstring(xml)
+        names.update(b.get(W + 'name') for b in root.iter(W + 'bookmarkStart'))
+        targets.update(link.get(W + 'anchor') for link in root.iter(W + 'hyperlink')
+                       if not link.get(rel) and link.get(W + 'anchor'))
+    return sorted(targets - names - {'_top'})
+
+
 def check_images(archive, parts, expected, fail):
     """按图片描述中的原路径找到引用关系，核对实际嵌入文件，重复引用只读一次。"""
     if not expected:
@@ -75,6 +91,7 @@ def main():
     ap.add_argument('--number', default='all', choices=['all', 'tag', 'none'])
     ap.add_argument('--prepared-md', help='预处理 Markdown，用于核对已解析图片及引用')
     ap.add_argument('--pre-report', help='预处理报告，用于核对 Obsidian 图片内容')
+    ap.add_argument('--template', help='正文将插入的 DOCX 模板，用于核对跨模板链接')
     ap.add_argument('--number-captions', action='store_true')
     ap.add_argument('--strict', action='store_true')
     ap.add_argument('--bibliography')
@@ -149,7 +166,10 @@ def main():
         fail.append('行内公式数量不符: 源 %d -> 产出 %d' % (n_inline, got_inline))
 
     # ---- 3. 中文正文逐字比对 ----
-    visible_text = docx_text(parts)
+    scripts = []
+    visible_text = docx_text(parts, scripts)
+    if scripts != source['scripts']:
+        fail.append('正文或脚注中上下标的内容、类型或顺序不符')
     placeholder = re.compile(r'［待插入图片：([^］]*)］')
     missing_images = placeholder.findall(visible_text)
     actual_text = placeholder.sub('', visible_text)
@@ -159,6 +179,9 @@ def main():
     # 跨行间公式的链接可能拆成多段，只检查是否少于原稿。
     if len(re.findall(r'<w:hyperlink\b', s)) < source['links']:
         fail.append('正文超链接缺失')
+    missing = missing_anchors(parts, a.template)
+    if missing:
+        (fail if a.strict else warn).append('文内链接找不到书签: %s' % '、'.join(missing[:5]))
     if len(re.findall(r'<w:(?:footnote|endnote)Reference\b', s)) != source['notes']:
         fail.append('脚注引用数量与原稿不符')
     x, y = cjk(source['text']), cjk(actual_text)

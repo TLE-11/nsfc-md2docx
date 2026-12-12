@@ -77,6 +77,60 @@ class ConversionTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(expected, result.stdout)
 
+    def test_heading_links_survive_renumbering(self):
+        text = ('[第一处](#图-7-分析) [第二处](#图-7-分析-1) [图 7 分析] '
+                '[推导](#式7的推导) [附录](#图7) [外部](https://example.org/#other)\n\n'
+                '[参见][图 7 分析] [式（7）的推导][] [查阅][附录]\n\n[附录]: https://example.org/extra\n\n'
+                '# 图 7 分析\n\n图 7：实验结果\n\n## 图 7 分析\n\n'
+                '式（7）的推导\n===========\n\n$$x=y \\tag{7}$$\n\n# 附录 {#图7}')
+        expected = ['图-7-分析', '图-7-分析-1', '图-7-分析', '式7的推导', '图7', '图-7-分析', '式7的推导']
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                doc, parts, _ = self.convert('headings', mode, text,
+                                             options=('--number-captions', '--strict'))
+                anchors = [n.get(W + 'anchor') for n in doc.iter(W + 'hyperlink') if n.get(W + 'anchor')]
+                self.assertEqual(anchors, expected)
+                names = {n.get(W + 'name') for n in doc.iter(W + 'bookmarkStart')}
+                self.assertTrue(set(expected) <= names, names)
+                self.assertIn('图 1 分析', ''.join(doc.itertext()))
+                self.assertIn('式（1）的推导', ''.join(doc.itertext()))
+                self.assertIn(b'https://example.org/#other', parts['word/_rels/document.xml.rels'])
+                self.assertIn(b'https://example.org/extra', parts['word/_rels/document.xml.rels'])
+
+    def test_formatted_heading_references_use_original_pandoc_keys(self):
+        # 文字相同但加粗不同的两个标题有不同的隐式引用键，不能去掉格式后猜目标。
+        text = ('[加粗][图 **7** 分析] [普通][图   7 分析] [图 **7** 分析][]\n\n'
+                '# 图 7 分析\n\n# 图 **7** 分析\n\n图 7：结果\n\n'
+                '~~~\n[图 7 分析]: https://example.org/ignored\n~~~')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                doc, _, _ = self.convert('heading_keys', mode, text, options=('--number-captions', '--strict'))
+                self.assertEqual([h.get(W + 'anchor') for h in doc.iter(W + 'hyperlink')],
+                                 ['图-7-分析-1', '图-7-分析', '图-7-分析-1'])
+
+    def test_internal_links_between_template_body_and_notes(self):
+        template = self.work / 'links.docx'
+        subprocess.run(['pandoc', '-f', 'markdown', '-o', str(template)], check=True,
+                       input='# 封面 {#cover}\n\n[正文](#body)\n\n{{正文}}', encoding='utf-8')
+        text = '# 正文 {#body}\n\n[封面](#cover)。详见注[^a]。\n\n[^a]: [正文](#body)。'
+        doc, parts, _ = self.convert('cover', text=text, options=('--template', str(template), '--strict'))
+        self.assertEqual([n.get(W + 'anchor') for n in doc.iter(W + 'hyperlink')], ['body', 'cover'])
+        notes = ET.fromstring(parts['word/footnotes.xml'])
+        self.assertEqual([n.get(W + 'anchor') for n in notes.iter(W + 'hyperlink')], ['body'])
+
+    def test_dangling_anchor_warns_and_strict_preserves_outputs(self):
+        text = '见[附录](#appendix)及注[^a]。\n\n[^a]: [数据](#data)。'
+        _, _, log = self.convert('dangling', text=text)
+        self.assertIn('注意: 文内链接找不到书签', log)
+        out = self.work / 'dangling-omml-all.docx'
+        previous = out.read_bytes()
+        pdf = out.with_suffix('.pdf')
+        pdf.write_bytes(b'previous pdf')
+        _, _, log = self.convert('dangling', text='新稿。' + text, success=False, options=('--strict', '--pdf'))
+        self.assertIn('文内链接找不到书签: appendix、data', log)
+        self.assertEqual(out.read_bytes(), previous)
+        self.assertEqual(pdf.read_bytes(), b'previous pdf')
+
     def test_literal_ampersand_and_alignment(self):
         tree, _, _ = self.convert('literal_amp', text=(
             r'公司名称 $R\&D$ 和 $\text{R\&D}$。' + '\n\n' +
@@ -189,6 +243,28 @@ class ConversionTests(unittest.TestCase):
                 refs = [f.get(W + 'instr').split()[1] for f in tree.findall('.//w:fldSimple', NS)
                         if ' REF ' in f.get(W + 'instr', '')]
                 self.assertEqual(refs, ['eq_1', 'eq_3', 'eq_4', 'eq_2'])
+
+    def test_bold_equation_reference_groups(self):
+        text = ('由式（__7__）、（__8__）和（9）可知。另见式 __（8）__ 及（**7**）。\n\n'
+                '**式（7）**、**（9）** 与 __（8）__ 对照。\n\n'
+                '代码 `式（__7__）`，见[式（__7__）](https://example.org/7)。\n\n'
+                '$$a=1 \\tag{7}$$\n\n$$b=2 \\tag{8}$$\n\n$$c=3 \\tag{9}$$')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                doc, _, _ = self.convert('bold_refs', mode, text=text, options=['--strict'])
+                visible = ''.join(doc.itertext())
+                self.assertIn('由式（1）、（2）和（3）可知。另见式 （2） 及（1）。', visible)
+                self.assertIn('式（1）、（3） 与 （2） 对照。', visible)
+                self.assertIn('代码 式（__7__），见式（7）。', visible)
+                self.assertEqual(''.join(next(doc.iter(W + 'hyperlink')).itertext()), '式（7）')
+                fields = [f for f in doc.iter(W + 'fldSimple') if ' REF ' in f.get(W + 'instr', '')]
+                self.assertEqual([f.get(W + 'instr').split()[1] for f in fields],
+                                 ['eq_1', 'eq_2', 'eq_3', 'eq_2', 'eq_1', 'eq_1', 'eq_3', 'eq_2'])
+                self.assertEqual([f.find('.//w:b', NS) is not None for f in fields],
+                                 [True, True, False, True, True, True, True, True])
+        _, _, log = self.convert('bold_refs', text=text.replace('（__8__）', '（__99__）'),
+                                 success=False, options=['--strict'])
+        self.assertIn('式（__99__）', log)
 
     def test_chapter_numbers_and_reference_targets(self):
         text = ('# 1 引言\n\n$$a=0$$\n\n# 第2章 方法\n\n$$x=1$$\n\n'
