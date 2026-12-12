@@ -238,6 +238,7 @@ def strip_marks(para_xml):
 RUN_RE = re.compile(r'<w:r>(?:(?!</w:r>).)*?</w:r>', re.S)
 EQNO = re.compile(r'⟦EQNO:([^|⟧]*)\|([^|⟧]*)\|(\d+)⟧')
 MISSING_IMAGE = re.compile(r'⟦MISSINGIMGX:([a-f0-9]*)⟧|⟦MISSINGIMG:([^⟧]*)⟧')
+FIGURE = re.compile(r'⟦FIGPH⟧(.*?)⟦ENDPH⟧', re.S)
 
 
 def missing_name(match):
@@ -508,14 +509,16 @@ def process(xml, stats, math_list=None, seq_field=True):
             txt = plain(x)
 
         # --- 4: 图占位 ----------------------------------------------
-        if '⟦FIGPH⟧' in txt:
-            label = txt.replace('⟦FIGPH⟧', '').strip()
-            p = ('<w:p><w:pPr><w:pStyle w:val="Caption"/></w:pPr>%s</w:p>'
-                 % red_run('［%s］' % label))
-            out.append(p)
-            stats['figph'] += 1
-            i += 1
-            continue
+        if FIGURE.search(txt):
+            # 只替换占位文字，不能用整段纯文本重建 XML，否则会删除链接、脚注和公式。
+            stats['figph'] += len(FIGURE.findall(txt))
+            x = replace_token_runs(x, FIGURE, lambda m: red_run('［%s］' % m[1]))
+            # 占位内有加粗、链接等跨 run 内容时，保留原格式，只替换两端的标记。
+            x = x.replace('⟦FIGPH⟧', '［').replace('⟦ENDPH⟧', '］')
+            if not FIGURE.sub('', txt).strip() and not any(
+                    tag in x for tag in ('<w:drawing', '<w:footnoteReference', '<w:endnoteReference')):
+                x = set_style(x, 'Caption')
+            txt = plain(x)
 
         # --- 5: 图表题注 --------------------------------------------
         # SourceCode 段落排除：代码块里的「图 1：xxx」是字面文字，不是题注
@@ -541,6 +544,27 @@ def process(xml, stats, math_list=None, seq_field=True):
     if left:
         stats['leftover'] = left[:10]
     return head + new_body + tail
+
+
+def fix_note_images(archive, changed):
+    """Pandoc 3.11 会把脚注图片关系只写在正文。每个部件需要自己的关系表。"""
+    for part in ('footnotes', 'endnotes'):
+        xml = changed.get('word/%s.xml' % part, b'').decode('utf-8')
+        ids = set(re.findall(r'\br:embed="([^"]+)"', xml))
+        if not ids:
+            continue
+        name = 'word/_rels/%s.xml.rels' % part
+        if name not in archive.namelist():
+            continue
+        notes = minidom.parseString(archive.read(name))
+        ids.difference_update(r.getAttribute('Id') for r in notes.getElementsByTagName('Relationship'))
+        if not ids:
+            continue
+        main = minidom.parseString(archive.read('word/_rels/document.xml.rels'))
+        for rel in main.getElementsByTagName('Relationship'):
+            if rel.getAttribute('Id') in ids and rel.getAttribute('Type').endswith('/image'):
+                notes.documentElement.appendChild(notes.importNode(rel, True))
+        changed[name] = notes.toxml(encoding='utf-8')
 
 
 def main():
@@ -584,6 +608,7 @@ def main():
                 xml, count = layout_equations(xml, styles, width, height)
                 wrapped += count
                 changed[name] = xml.encode('utf-8')
+            fix_note_images(zin, changed)
             changed['word/styles.xml'] = styles.encode('utf-8')
         except LayoutError as error:
             sys.exit('[post] 公式排版失败: %s' % error)

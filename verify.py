@@ -11,15 +11,18 @@
   6. OOXML 结构：表格单元格必须含段落、相邻表格不得直接拼接
 """
 import argparse
+import hashlib
+import json
 import os
 import re
 import sys
 import zipfile
+from collections import Counter
 from xml.etree import ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import post  # noqa: E402
-from source_model import markdown_model, docx_text
+from source_model import W, markdown_model, docx_text
 
 
 def _console_safe():
@@ -35,6 +38,35 @@ def cjk(t):
     return ''.join(c for c in t if '\u4e00' <= c <= '\u9fff')
 
 
+def check_images(archive, parts, expected, fail):
+    """按图片描述中的原路径找到引用关系，核对实际嵌入文件，重复引用只读一次。"""
+    if not expected:
+        return
+    embed = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed'
+    seen, hashes = set(), {}
+    files = set(archive.namelist())
+    for name, xml in parts.items():
+        rels = name.replace('word/', 'word/_rels/') + '.rels'
+        if rels not in files:
+            continue
+        targets = {r.get('Id'): r.get('Target') for r in ET.fromstring(archive.read(rels))}
+        for drawing in ET.fromstring(xml).iter(W + 'drawing'):
+            info = drawing.find('.//{http://schemas.openxmlformats.org/drawingml/2006/picture}cNvPr')
+            path = info.get('descr') if info is not None else None
+            if path not in expected:
+                continue
+            blip = drawing.find('.//{http://schemas.openxmlformats.org/drawingml/2006/main}blip')
+            target = targets.get(blip.get(embed)) if blip is not None else None
+            media = 'word/' + (target or '')
+            if media not in hashes and media in files:
+                hashes[media] = hashlib.sha256(archive.read(media)).hexdigest()
+            seen.add(path)
+            if hashes.get(media) != expected[path]:
+                fail.append('嵌入图片与原图不符: %s' % path)
+    for path in sorted(expected.keys() - seen):
+        fail.append('未找到原图对应的绘图对象: %s' % path)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('src_md')
@@ -42,6 +74,7 @@ def main():
     ap.add_argument('--math-mode', default='omml')
     ap.add_argument('--number', default='all', choices=['all', 'tag', 'none'])
     ap.add_argument('--prepared-md', help='预处理 Markdown，用于核对已解析图片及引用')
+    ap.add_argument('--pre-report', help='预处理报告，用于核对 Obsidian 图片内容')
     a = ap.parse_args()
     _console_safe()
 
@@ -68,6 +101,9 @@ def main():
     # 字面正则静默漏掉一半匹配
     parts = {n: z.read(n) for n in ('word/document.xml', 'word/footnotes.xml',
                                     'word/endnotes.xml') if n in z.namelist()}
+    if a.pre_report:
+        with open(a.pre_report, encoding='utf-8') as report:
+            check_images(z, parts, json.load(report).get('image_hashes', {}), fail)
     s = ''.join(post.normalize_xml(value.decode('utf-8')) for value in parts.values())
     z.close()
 
@@ -113,6 +149,14 @@ def main():
     placeholder = re.compile(r'［待插入图片：([^］]*)］')
     missing_images = placeholder.findall(visible_text)
     actual_text = placeholder.sub('', visible_text)
+    missing_angles = Counter(source['angles']) - Counter(re.findall(r'<[^<>]+>', actual_text))
+    if missing_angles:
+        fail.append('正文尖括号内容缺失或改变: %s' % list(missing_angles)[:5])
+    # 跨行间公式的链接可能拆成多段，只检查是否少于原稿。
+    if len(re.findall(r'<w:hyperlink\b', s)) < source['links']:
+        fail.append('正文超链接缺失')
+    if len(re.findall(r'<w:(?:footnote|endnote)Reference\b', s)) != source['notes']:
+        fail.append('脚注引用数量与原稿不符')
     x, y = cjk(source['text']), cjk(actual_text)
     if x != y:
         import difflib
@@ -127,13 +171,16 @@ def main():
                 fail.append('    %-7s 源=%r 产出=%r' % (t, u[:40], v[:40]))
 
     # ---- 4. 公式编号 ----
-    nums = []
+    nums, labels = [], {}
     for p in paras:
         if '<w:pStyle w:val="EquationNumbered"/>' not in p:
             continue
-        m = re.search(r'（([\d\-]+)）', re.sub(r'<[^>]+>', '', p))
+        m = re.search(r'（(\d+(?:-\d+)?)）\s*$', post.plain(p))
         if m:
             nums.append(m.group(1))
+            bookmark = re.search(r'w:name="(eq_\d+)"', p)
+            if bookmark:
+                labels[bookmark.group(1)] = m.group(1)
     # 公式编号必须靠制表位排版。正文里的内容表格是合法的，只查「疑似公式编号表格」：
     # 单行、含公式、且某个单元格是「（n）」——那种会在 Word/WPS 里显示屏幕虚框。
     eqtbl = 0
@@ -165,13 +212,18 @@ def main():
         ints = [int(x) for x in nums]
         if sorted(ints) != list(range(1, len(ints) + 1)):
             fail.append('公式编号非 1..N 连续，前 20 个: %s' % ints[:20])
-        for p in paras:
-            if '<w:pStyle w:val="EquationNumbered"/>' not in p:
-                continue
-            label = re.search(r'（(\d+)）', re.sub(r'<[^>]+>', '', p))
-            bookmark = re.search(r'w:name="eq_(\d+)"', p)
-            if label and bookmark and int(label.group(1)) != int(bookmark.group(1)):
-                fail.append('公式书签与编号不符: eq_%s -> %s' % (bookmark.group(1), label.group(1)))
+        for bookmark, label in labels.items():
+            if bookmark != 'eq_' + label:
+                fail.append('公式书签与编号不符: %s -> %s' % (bookmark, label))
+    actual_refs = []
+    for value in parts.values():
+        for field in ET.fromstring(value).iter(W + 'fldSimple'):
+            match = re.search(r'\bREF (eq_\d+)\b', field.get(W + 'instr', ''))
+            if match:
+                target, cached = match.group(1), ''.join(field.itertext())
+                actual_refs.append((target, cached))
+                if labels.get(target) != cached:
+                    fail.append('REF 引用目标与缓存值不符: %s -> %s' % (target, cached))
 
     # ---- 5. 残留物 ----
     if '⟦' in s:
@@ -193,14 +245,6 @@ def main():
             fail.append('缺图占位的文件名或数量不符: 预期 %d 处 -> 产出 %d 处'
                         % (len(expected_missing), len(missing_images)))
         expected_refs = re.findall(r'⟦EQREF:(eq_\d+)\\?\|([^⟧]+)⟧', prepared)
-        actual_refs = []
-        for value in parts.values():
-            for field in ET.fromstring(value).iter(
-                    '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}fldSimple'):
-                instruction = field.get('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}instr', '')
-                match = re.search(r'\bREF (eq_\d+)\b', instruction)
-                if match:
-                    actual_refs.append((match.group(1), ''.join(field.itertext())))
         if sorted(expected_refs) != sorted(actual_refs):
             fail.append('REF 引用目标、数量或缓存值与预处理结果不符')
     expected_images = source['images'] + max(0, source['wiki_images'] - len(expected_missing))

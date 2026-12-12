@@ -11,13 +11,16 @@ M = '{http://schemas.openxmlformats.org/officeDocument/2006/math}'
 
 def markdown_model(text):
     model = {'block': 0, 'inline': 0, 'tag': 0, 'images': 0,
-             'wiki_images': 0, 'ampersands': 0}
+             'wiki_images': 0, 'ampersands': 0, 'links': 0, 'notes': 0, 'angles': []}
     # 只规整数学块的空行和容器前缀，不使用转换器的编号、字体或正文改写。
     text = pre.map_math(text, lambda s: '$$' + pre.compact_math(s) + '$$',
                         lambda s: '$' + s + '$')
+    text = pre.separate_figures(text)
+
     def skip_wiki_image(match):
         model['wiki_images'] += 1
-        return ''
+        # 保留段内位置，否则相邻的普通图片会被误认为独立插图，额外生成题注。
+        return 'WIKIIMAGE'
     text = pre.map_noncode(text, lambda s: re.sub(r'!\[\[[^\]]*\]\]', skip_wiki_image, s))
 
     def visit(node):
@@ -27,6 +30,8 @@ def markdown_model(text):
             return ''
         kind, content = node.get('t'), node.get('c')
         if kind == 'Str':
+            # 保留可见的尖括号文本，中文逐字比对无法发现其中的字母或数字丢失。
+            model['angles'].extend(re.findall(r'<[^<>]+>', content))
             return content
         if kind in ('Code', 'CodeBlock', 'RawInline', 'RawBlock'):
             return ''
@@ -40,7 +45,10 @@ def markdown_model(text):
             model['images'] += 1
             return ''  # alt 属性不是正文；独立图片的题注位于 Figure/Caption 中。
         if kind == 'Link':
+            model['links'] += 1
             return visit(content[1])
+        if kind == 'Note':
+            model['notes'] += 1
         return visit(content)
 
     model['text'] = visit(parse_markdown(text)['blocks'])

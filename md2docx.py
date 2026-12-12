@@ -36,6 +36,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PANDOC_FROM = ('markdown+tex_math_dollars-yaml_metadata_block'
                '-simple_tables-multiline_tables')
 
+# Pandoc 可能把两个不等式之间的文字解析成无属性值的 HTML 标签。
+# 限定为两个操作数和连接词，不展开真实标签、带属性的标记或注释。
+COMPARISON = re.compile(
+    r'<[\w.]+(?:\s+(?:and|or|then|[\u4e00-\u9fff]+)\s+|\s*[\u4e00-\u9fff]\s*)[\w.]+>',
+    re.I)
+
 
 def which_pandoc():
     p = shutil.which('pandoc')
@@ -76,8 +82,7 @@ def parse_markdown(text):
             if re.match(r'\\(?:(?:re)?newcommand|providecommand|def|DeclareMathOperator)\b', value):
                 return node
         elif fmt == 'html':
-            # 例如 x<y 且 y>0 的中间部分会被误读为 HTML。保留注释和真实标签的原语义。
-            if not re.fullmatch(r'<[A-Za-z][\w.]*(?:\s+(?:and|or)\s+|\s*(?:且|或|和|并且)\s*)[\w.]+>', value):
+            if not COMPARISON.fullmatch(value):
                 return node
         else:
             return node
@@ -180,13 +185,14 @@ def main():
         fd, candidate = tempfile.mkstemp(prefix='.md2docx-', suffix='.docx', dir=out_dir)
         os.close(fd)
         pre_md = os.path.join(tmp, 'pre.md')
+        report = os.path.join(tmp, 'pre.json')
         math_json = os.path.join(tmp, 'math.json')
         step1 = os.path.join(tmp, 'step1.docx')
 
         print('[pipe] 1/4 预处理（公式 %s，编号 %s/%s）'
               % (a.math_mode, a.number, a.number_style))
         cmd = [py, os.path.join(HERE, 'pre.py'), a.src, pre_md,
-               '--math-mode', a.math_mode, '--math-json', math_json,
+               '--math-mode', a.math_mode, '--math-json', math_json, '--report', report,
                '--number', a.number, '--number-style', a.number_style]
         if a.assets:
             cmd += ['--assets'] + a.assets
@@ -209,7 +215,7 @@ def main():
         print('[pipe] 4/4 校验')
         r = subprocess.run([py, os.path.join(HERE, 'verify.py'), a.src, candidate,
                             '--math-mode', a.math_mode, '--number', a.number,
-                            '--prepared-md', pre_md])
+                            '--prepared-md', pre_md, '--pre-report', report])
         if r.returncode != 0:
             sys.exit('[pipe] 校验未通过，产物可能有问题，请看上面的失败项')
         os.replace(candidate, out)
