@@ -74,7 +74,7 @@ def check_images(pdf, expected_widths, table=False):
         assert len(images) == len(expected_widths), '图片丢失或重复'
         raster = page.to_image(resolution=144).original.convert('RGB')
         right = page.width / 2 if table else page.width - 1797 / 20
-        widths = []
+        widths, heights = [], []
         for img, expected in zip(images, expected_widths):
             assert img['x0'] >= 1797 / 20 - 1 and img['x1'] <= right + 1, '图片越过版心或单元格边界'
             assert abs(img['width'] - expected) < 1, '图片宽度不符合预期'
@@ -84,10 +84,15 @@ def check_images(pdf, expected_widths, table=False):
             visible = sum(b - r > 50 for r, _, b in pixels) / 2
             assert abs(visible - img['width']) < 1, '图片被裁切: %.1f / %.1f pt' % (visible, img['width'])
             widths.append(visible)
+            col = int(img['x0'] + img['x1'])
+            rows = range(int(img['top'] * 2), int(img['bottom'] * 2))
+            height = sum(b - r > 50 for r, _, b in (raster.getpixel((col, y)) for y in rows)) / 2
+            assert abs(height - img['height']) < 1, '图片上下被裁切'
+            heights.append(height)
         if not table:
             assert 'Tail 123.' in page.extract_text(), '图文混排时尾文丢失'
             assert any(link.get('uri') == 'https://example.com/source' for link in page.hyperlinks), '图文混排时链接丢失'
-        return {'visible_widths_pt': widths}
+        return {'visible_widths_pt': widths, 'visible_heights_pt': heights}
 
 
 def check_tall_image(pdf):
@@ -182,6 +187,27 @@ def main():
         pdf = convert_render('image_body', 'Figure results.\n\n![](plot.png){width=800px}\n\n'
                              '[Source](https://example.com/source) ![](plot.png){width=80px} Tail 123.\n')
         results['image_body'] = check_images(pdf, [415, 60])
+        # 普通 Word 模板缺少 Pandoc 首段和表格样式，BodyText 只设段距，从 Normal 继承固定行距。
+        fixed = out / 'fixed-line-reference.docx'
+        with zipfile.ZipFile(reference) as z, zipfile.ZipFile(fixed, 'w') as target:
+            for name in z.namelist():
+                data = z.read(name)
+                if name == 'word/styles.xml':
+                    styles = minidom.parseString(data)
+                    by_id = {s.getAttribute('w:styleId'): s for s in styles.getElementsByTagName('w:style')}
+                    for sid in ('FirstParagraph', 'Compact'):
+                        styles.documentElement.removeChild(by_id[sid])
+                    normal = by_id['Normal'].getElementsByTagName('w:spacing')[0]
+                    normal.setAttribute('w:lineRule', 'exact')
+                    normal.setAttribute('w:line', '400')
+                    body = by_id['BodyText'].getElementsByTagName('w:spacing')[0]
+                    body.removeAttribute('w:lineRule')
+                    body.removeAttribute('w:line')
+                    data = styles.toxml(encoding='utf-8')
+                target.writestr(name, data)
+        pdf = convert_render('image_fixed_line', '![](plot.png)\n\nText.\n\n![](plot.png)\n\n'
+                             '| Figure | Name |\n|---|---|\n| ![](plot.png) | Sample |\n', fixed)
+        results['image_fixed_line'] = check_images(pdf, [200, 200, 187.2], table=True)
         # 两种图都要触发按高度缩放。表格里的图即使先缩到列宽，仍会超过页高。
         tall = '![](plot.png){width=360px height=1800px}'
         results['image_tall'] = check_tall_image(convert_render('image_tall', 'Start.\n\n' + tall + '\n\nEnd.'))
@@ -190,7 +216,7 @@ def main():
         results['image_links'] = check_picture_links(convert_render(
             'image_links', '[![](plot.png)](https://example.org/a)\n\n'
             '[![](plot.png) Details](https://example.org/b)\n\n[![](plot.png)](#target)\n\n# Target'))
-        for name in ('image_table', 'image_body', 'image_tall', 'table_tall', 'image_links'):
+        for name in ('image_table', 'image_body', 'image_fixed_line', 'image_tall', 'table_tall', 'image_links'):
             print('PASS', name, results[name], flush=True)
 
         for name, content, ref, numbering, terms in cases:

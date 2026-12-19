@@ -5,7 +5,7 @@
   1. docx 包内所有 XML 格式合法
   2. 公式数量：源文件里数出来的块公式/行内公式，与 docx 里的实际数量一致
      （omml 模式比 <m:oMath>/<m:oMathPara>；latex 模式比 MathSource 文本 run）
-  3. 中文正文逐字比对（剔除公式与占位提示），检出被吞的段落
+  3. 核对中文、正文数值与单位，排除公式和缺图占位提示
   4. 公式编号连续性
   5. 无残留内部标记、无泄漏的 markdown 语法、公式里无可见 &
   6. OOXML 结构：表格单元格必须含段落、相邻表格不得直接拼接
@@ -18,11 +18,12 @@ import re
 import sys
 import zipfile
 from collections import Counter
+from itertools import zip_longest
 from xml.etree import ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import post  # noqa: E402
-from source_model import W, markdown_model, docx_text
+from source_model import CELL, NOTE, OBJECT, W, markdown_model, docx_text
 
 
 def _console_safe():
@@ -36,6 +37,34 @@ def _console_safe():
 
 def cjk(t):
     return ''.join(c for c in t if '\u4e00' <= c <= '\u9fff')
+
+
+# 数值可以跨多个不同字体的 run。先还原阅读顺序，再比较正负号、小数、指数和相邻单位。
+NUMBER = re.compile(r'(?:[+±∓−-][ \t\u00a0]*)?(?:\d+(?:[.,]\d+)*|\.\d+)(?:[eE][+−-]?\d+)?'
+                    r'(?:[ \t\u00a0]*[a-zA-ZµμΩ℃℉°%％‰]+(?:[ \t\u00a0]*[/·][ \t\u00a0]*[a-zA-ZµμΩ]+)*)?')
+
+
+def numeric_values(text):
+    cell = note = 0
+    for part in re.split('([' + CELL + NOTE + '])', text):
+        if part == CELL:
+            cell += 1
+        elif part == NOTE:
+            note += 1
+        else:
+            for match in NUMBER.finditer(part):
+                yield cell, note, ''.join(match[0].split())
+
+
+def check_numbers(expected, actual, fail):
+    for left, right in zip_longest(numeric_values(expected), numeric_values(actual)):
+        if left != right:
+            if left and right and left[:2] != right[:2]:
+                fail.append('正文数字所在单元格或脚注不符：原稿 %s，成品 %s' % (left[2], right[2]))
+            else:
+                fail.append('正文数字或单位不符：原稿 %s，成品 %s' %
+                            (left[2] if left else '无', right[2] if right else '无'))
+            return
 
 
 def check_anchors(parts, template, issues):
@@ -110,7 +139,7 @@ def main():
     # ---- 源文件侧清点（先规整数学块，再用 Pandoc 文档结构计数）----
     # utf-8-sig 与 pre.py 口径一致，否则带 BOM 时两侧首行标题判定不一致
     raw = open(a.src_md, encoding='utf-8-sig').read()
-    source = markdown_model(raw, a.bibliography, a.csl, a.number, a.number_captions)
+    source = markdown_model(raw, a.bibliography, a.csl, a.number, a.number_captions, a.src_md)
     n_block, n_inline, n_tag = source['block'], source['inline'], source['tag']
 
     z = zipfile.ZipFile(a.out_docx)
@@ -170,14 +199,15 @@ def main():
     if got_inline != n_inline:
         fail.append('行内公式数量不符: 源 %d -> 产出 %d' % (n_inline, got_inline))
 
-    # ---- 3. 中文正文逐字比对 ----
+    # ---- 3. 正文、数值和单位比对 ----
     scripts = []
-    visible_text = docx_text(parts, scripts)
+    visible_text = docx_text(parts, scripts, source['equation_tags'])
     if scripts != source['scripts']:
         fail.append('正文或脚注中上下标的内容、类型或顺序不符')
     placeholder = re.compile(r'［待插入图片：([^］]*)］')
     missing_images = placeholder.findall(visible_text)
-    actual_text = placeholder.sub('', visible_text)
+    actual_text = placeholder.sub(OBJECT, visible_text)
+    check_numbers(source['text'], actual_text, fail)
     missing_angles = Counter(source['angles']) - Counter(re.findall(r'<[^<>]+>', actual_text))
     if missing_angles:
         fail.append('正文尖括号内容缺失或改变: %s' % list(missing_angles)[:5])

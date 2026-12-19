@@ -86,6 +86,10 @@ class CaptionTests(unittest.TestCase):
         counts = '绘制折线图 7 张，生成统计表 5 张。每张数据表 5 列，共 100 行。另有插图 12 幅。'
         text = (counts + '\n\n如图 7、9 所示，见表 5 和 6。图 **9** 与 5 个样本。'
                 '表 5 列出了参数。图 7 至 9，表 5～6。\n\n'
+                '对比图 7 与 9 mg/L 的实测值。表 5 和 **6** GHz。图 9 Mean 曲线。'
+                '见图 7 与 11 ℃ 下的结果，另见表 6 和 5 μm 的样本。'
+                '图 7 与 9 **mM**，表 6 和 5 毫克/升。图 7 与 9 × 10³ 米。'
+                '图 7 与 9 IU/mL，图 7 与 9 kDa，图 7 与 9 mmHg，图 7 与 9 wt%。\n\n'
                 '图 7：甲\n图 9：乙\n表 5：丙\n表 6：丁')
         for mode in ('omml', 'latex'):
             with self.subTest(mode=mode):
@@ -94,10 +98,17 @@ class CaptionTests(unittest.TestCase):
                 self.assertEqual(''.join(paragraphs[0].itertext()), counts)
                 self.assertEqual(''.join(paragraphs[1].itertext()),
                                  '如图 1、2 所示，见表 1 和 2。图 2 与 5 个样本。表 1 列出了参数。图 1 至 2，表 1～2。')
+                self.assertEqual(''.join(paragraphs[2].itertext()),
+                                 '对比图 1 与 9 mg/L 的实测值。表 1 和 6 GHz。图 2 Mean 曲线。'
+                                 '见图 1 与 11 ℃ 下的结果，另见表 2 和 5 μm 的样本。'
+                                 '图 1 与 9 mM，表 2 和 5 毫克/升。图 1 与 9 × 10³ 米。'
+                                 '图 1 与 9 IU/mL，图 1 与 9 kDa，图 1 与 9 mmHg，图 1 与 9 wt%。')
                 refs = [f.get(W + 'instr').split()[1] for f in doc.iter(W + 'fldSimple')
                         if ' REF ' in f.get(W + 'instr')]
                 both = ['cap_fig_1', 'cap_fig_2', 'cap_tbl_1', 'cap_tbl_2']
-                self.assertEqual(refs, both + ['cap_fig_2', 'cap_tbl_1'] + both)
+                self.assertEqual(refs, both + ['cap_fig_2', 'cap_tbl_1'] + both
+                                 + ['cap_fig_1', 'cap_tbl_1', 'cap_fig_2', 'cap_fig_1', 'cap_tbl_2',
+                                    'cap_fig_1', 'cap_tbl_2', 'cap_fig_1'] + ['cap_fig_1'] * 4)
 
     def test_soft_wrapped_references_and_quantities(self):
         text = ('如图 7、\n9 所示。另见表\n5。\n\n'

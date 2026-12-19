@@ -18,25 +18,23 @@ def tex_citation(value):
     return {'t': 'Cite', 'c': [citations, [{'t': 'Str', 'c': value}]]}
 
 
-def _cited_keys(node):
+def _citations(node):
     """只取 Pandoc 已识别的真实引用，跳过代码、注释和未引用的文献。"""
     if isinstance(node, list):
         for item in node:
-            yield from _cited_keys(item)
+            yield from _citations(item)
     elif isinstance(node, dict):
         if node.get('t') == 'Cite':
-            for citation in node['c'][0]:
-                yield citation['citationId']
-        yield from _cited_keys(node.get('c'))
+            yield from node['c'][0]
+        yield from _citations(node.get('c'))
 
 
-def _conflicting_keys(pandoc, bibliography, blocks):
+def _conflicting_keys(pandoc, bibliography, cited):
     # citeproc 遇到同键文献可能静默覆盖。先用同一解析器取出全部条目，
     # 让 Pandoc 处理 BibTeX 注释、宏和嵌套花括号，按原始大小写匹配键。
     path = Path(bibliography).absolute()
     reader = {'.bib': 'biblatex', '.biblatex': 'biblatex', '.bibtex': 'bibtex',
               '.json': 'csljson', '.csljson': 'csljson', '.ris': 'ris'}.get(path.suffix.lower())
-    cited = set(_cited_keys(blocks))
     if not reader or not cited:
         return []
     result = subprocess.run([pandoc, '--from', reader, '--to', 'csljson', str(path)],
@@ -68,12 +66,21 @@ def apply_bibliography(document, pandoc, bibliography, csl=None, strict=False, q
                 raise ValueError('%s 找不到文件：%s' % (option, path))
             cmd.extend([option, str(Path(path).absolute())])
     if not quiet:
-        conflicts = _conflicting_keys(pandoc, bibliography, document['blocks'])
+        citations = list(_citations(document['blocks']))
+        # [@a，@b] 会把 @b 当成 @a 的后缀，citeproc 可能只显示后者。
+        # 合法页码后缀不是 Cite，英文分号和 \cite{a,b} 则生成并列条目。
+        nested = sorted({'@' + c['citationId'] for c in citations
+                         if any(n['t'] == 'Cite' for n in c['citationSuffix'])})
+        warnings = []
+        if nested:
+            warnings.append('文献引用可能遗漏，请用英文分号分隔同组引文，如 [@a; @b]，请检查：' + '、'.join(nested))
+        conflicts = _conflicting_keys(pandoc, bibliography, {c['citationId'] for c in citations})
         if conflicts:
-            warning = '文献键重复且对应不同条目：' + '、'.join(conflicts)
+            warnings.append('文献键重复且对应不同条目：' + '、'.join(conflicts))
+        for warning in warnings:
             if strict:
                 raise ValueError(warning)
-            print('[pipe] 注意：%s，请核对引用' % warning, file=sys.stderr)
+            print('[pipe] 注意：%s' % warning, file=sys.stderr)
     # 去掉末尾独占段落的注释，以免重复生成文献标题或在书目前留下空段。
     blocks = document['blocks'].copy()
     while blocks and _comment_only(blocks[-1]):

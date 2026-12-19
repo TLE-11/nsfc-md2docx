@@ -280,7 +280,7 @@ def container_width(node, page, inherited=None):
 
 
 def fit_images(p, inlines, page_width, page_height, style_id, inherited):
-    """按段落缩进与图片间距计算可用宽度，保留原有文字、链接和图片关系。"""
+    """按版心和段落格式容纳行内图片，保留原有文字、链接和图片关系。"""
     ppr = child(p, 'w:pPr')
     direct = child(ppr, 'w:ind')
     base = inherited(style_id, 'w:pPr', 'w:ind')
@@ -297,10 +297,19 @@ def fit_images(p, inlines, page_width, page_height, style_id, inherited):
                     return number(props, name) / 20
         return 0
 
+    # 段后间距和行距可以来自不同层级，不能在首个 w:spacing 处停止查找。
+    spacing = child(ppr, 'w:spacing')
+
+    def spacing_value(attr):
+        props = spacing
+        if props is None or not props.hasAttribute(attr):
+            props = inherited(style_id, 'w:pPr', 'w:spacing', attr)
+        return props.getAttribute(attr) if props else ''
+
     available = container_width(p, page_width, inherited) - indent('w:start', 'w:left') - indent('w:end', 'w:right')
     # 行内图片不能跨页。除段前段后外，给文字基线留一个字号，表格另留一行表头。
-    spacing = child(ppr, 'w:spacing') or inherited(style_id, 'w:pPr', 'w:spacing')
-    vertical = page_height - (number(spacing, 'w:before') + number(spacing, 'w:after')) / 20 - em
+    gap = sum(float(spacing_value(attr) or 0) for attr in ('w:before', 'w:after'))
+    vertical = page_height - gap / 20 - em
     if p.parentNode.tagName == 'w:tc':
         vertical -= 2 * em
     first = max(0, indent('w:firstLine'))
@@ -318,6 +327,17 @@ def fit_images(p, inlines, page_width, page_height, style_id, inherited):
         direct.setAttribute('w:firstLineChars', '0')
         direct.setAttribute('w:firstLine', '0')
         first = 0
+    # 固定行距会裁掉超出行高的图片。仅在图段把原行高改为最小值，不改模板样式。
+    if spacing_value('w:lineRule') == 'exact':
+        line = spacing_value('w:line')
+        if ppr is None:
+            ppr = p.insertBefore(element(p.ownerDocument, 'w:pPr'), p.firstChild)
+        if spacing is None:
+            spacing = element(p.ownerDocument, 'w:spacing')
+            ppr.insertBefore(spacing, direct or child(ppr, 'w:jc') or child(ppr, 'w:rPr') or child(ppr, 'w:sectPr'))
+        if line:
+            spacing.setAttribute('w:line', line)
+        spacing.setAttribute('w:lineRule', 'atLeast')
     for inline in inlines:
         # Pandoc 未写水平间距时，LibreOffice 仍会在两侧各留约 9 pt。
         # 显式间距按原值保留，和 wp:extent 一样以 EMU 为单位。
@@ -350,18 +370,30 @@ def fit_images(p, inlines, page_width, page_height, style_id, inherited):
 def layout_equations(xml, styles_xml, page_width=415.6, page_height=697.9):
     doc, styles = minidom.parseString(xml), minidom.parseString(styles_xml)
     style_map = {s.getAttribute('w:styleId'): s for s in styles.getElementsByTagName('w:style')}
+    default_style = next((sid for sid, s in style_map.items() if s.getAttribute('w:type') == 'paragraph'
+                          and s.getAttribute('w:default') in ('1', 'true', 'on')), 'Normal')
+    defaults = child(child(child(styles.documentElement, 'w:docDefaults'), 'w:pPrDefault'), 'w:pPr')
 
-    def inherited(style_id, group, prop):
+    def inherited(style_id, group, prop, attr=None):
         seen = set()
         while style_id in style_map and style_id not in seen:
             seen.add(style_id)
             st = style_map[style_id]
             value = child(child(st, group), prop)
-            if value is not None:
+            if value is not None and (not attr or value.hasAttribute(attr)):
                 return value
             based = child(st, 'w:basedOn')
             style_id = based.getAttribute('w:val') if based else ''
-        return None
+        return child(defaults, prop) if group == 'w:pPr' and attr else None
+
+    # 普通 Word 模板可能没有 Pandoc 的 Compact 样式。表格中留下这种悬空
+    # 引用时，LibreOffice 会忽略图片的行距，甚至把其他单元格排到错误的列。
+    if 'Compact' not in style_map:
+        for table in doc.getElementsByTagName('w:tbl'):
+            if table.getElementsByTagName('pic:pic'):
+                for style in table.getElementsByTagName('w:pStyle'):
+                    if style.getAttribute('w:val') == 'Compact':
+                        style.parentNode.removeChild(style)
 
     widths = paragraph_dimensions(doc, page_width, section_width)
     heights = paragraph_dimensions(doc, page_height, section_height)
@@ -372,7 +404,10 @@ def layout_equations(xml, styles_xml, page_width=415.6, page_height=697.9):
         style_id = style.getAttribute('w:val') if style else ''
         pictures = [n for n in p.getElementsByTagName('wp:inline') if n.getElementsByTagName('pic:pic')]
         if pictures:
-            fit_images(p, pictures, widths[p], heights[p], style_id or 'Normal', inherited)
+            if style is not None and style_id not in style_map:
+                ppr.removeChild(style)
+                style_id = ''
+            fit_images(p, pictures, widths[p], heights[p], style_id or default_style, inherited)
         if style_id not in ('EquationNumbered', 'EquationPara'):
             continue
         displays = children(p, 'm:oMathPara')

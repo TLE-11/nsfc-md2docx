@@ -277,6 +277,22 @@ LABEL_RE = re.compile(r'(?<!\\)((?:\\\\)*)\\label[ \t]*\{([^{}\n]+)\}')
 
 def equation_labels(body):
     return [key.strip() for _, key in LABEL_RE.findall(body) if key.strip()]
+
+
+def distinct_files(paths):
+    """保持搜索顺序，重叠目录和指向同一文件的软、硬链接只算一次。"""
+    distinct = {}
+    for path in dict.fromkeys(paths):
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            identity = (info.st_dev, info.st_ino) if info.st_ino else os.path.realpath(path)
+            distinct.setdefault(identity, path)
+    return list(distinct.values())
+
+
 # ------------------------------------------------------------------ 主处理流程
 
 def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
@@ -357,19 +373,10 @@ def process(text, assets_dirs, stats, math_mode='omml', math_sink=None,
         candidates = [os.path.abspath(os.path.join(d, name)) for d in directories]
         if '/' not in name and '\\' not in name:
             candidates.extend(img_index.get(name, ()))
-        # 草稿仍优先选择附件根目录，再按递归顺序。重叠目录、软硬链接只算一次。
-        distinct = {}
-        for path in dict.fromkeys(candidates):
-            try:
-                info = os.stat(path)
-            except OSError:
-                continue
-            if stat.S_ISREG(info.st_mode):
-                identity = (info.st_dev, info.st_ino) if info.st_ino else os.path.realpath(path)
-                distinct.setdefault(identity, path)
-        if len(distinct) > 1:
-            stats.setdefault('img_ambiguous', {})[name] = list(distinct.values())
-        return next(iter(distinct.values()), None)
+        matches = distinct_files(candidates)
+        if len(matches) > 1:
+            stats.setdefault('img_ambiguous', {})[name] = matches
+        return matches[0] if matches else None
 
     def on_wikiimg(m):
         name, _, size = m.group(1).partition('|')
@@ -513,7 +520,8 @@ def _optional_bold(pattern):
 
 # 允许段内软换行，但不能跨空行把下一段的「（1）」接到上一段。
 REF_SPACE = r'[^\S\n]*(?:\n[^\S\n]*)?'
-REF_ID = r'\d+(?:-\d+)?'
+# 旧公式号可能按章分段（2-7、2.7）或带子式后缀（7a、2.7b）。按完整标签查表。
+REF_ID = r'\d+(?:[.-]\d+)*[A-Za-z]?'
 REF_NUMBER = r'[（(]' + REF_SPACE + _optional_bold(REF_ID) + REF_SPACE + r'[)）]'
 REF_ITEM = _optional_bold(REF_NUMBER)
 LINK_DEFINITION = re.compile(r'^ {0,3}\[(?!\^)([^\]\n]+)\]:[ \t]*\S+', re.M)
