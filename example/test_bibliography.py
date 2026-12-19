@@ -85,6 +85,36 @@ class BibliographyTests(unittest.TestCase):
         self.convert(text, '--bibliography', bib.name, '--strict', error='li、wu')
         self.assertEqual(self.out.read_bytes(), previous)
 
+    def test_footnote_definitions_and_literals(self):
+        valid = ('重复引用[^a] 和 [^a]。字面量 `[^x]`、\\[^x]。<!-- [^x] -->\n\n'
+                 '[^a]: 同一来源。')
+        self.convert(valid, '--strict')
+        with zipfile.ZipFile(self.out) as z:
+            notes = ET.fromstring(z.read('word/footnotes.xml'))
+        self.assertEqual(''.join(notes.itertext()).count('同一来源。'), 2)
+        for text, warning in [
+                (valid + '\n\n[^a]: 其他来源。', '脚注定义重复：[^a]'),
+                ('数据[^2]。\n\n```\n[^2]: 示例。\n```', '脚注缺少定义：[^2]')]:
+            with self.subTest(warning=warning):
+                _, _, log = self.convert(text)
+                self.assertIn(warning, log)
+                previous = self.out.read_bytes()
+                self.convert(text, '--strict', error=warning)
+                self.assertEqual(self.out.read_bytes(), previous)
+
+    def test_malformed_citation_separator(self):
+        options = ('--bibliography', self.bib.name, '--csl', 'numeric.csl')
+        paras, _, _ = self.convert('见 [@li, p. 3; @wu]，代码 `[@li，@wu]`。', *options, '--strict')
+        self.assertEqual(paras[0], '见 [1, 2]，代码 [@li，@wu]。')
+        warning = '请用英文分号分隔同组引文'
+        _, _, log = self.convert('见 [@li，@wu]。', *options)
+        self.assertEqual(log.count(warning), 1)
+        previous = self.out.read_bytes()
+        for separator in ('，', ', ', '；'):
+            with self.subTest(separator=separator):
+                self.convert('见 [@li%s@wu]。' % separator, *options, '--strict', error=warning)
+                self.assertEqual(self.out.read_bytes(), previous)
+
     def test_only_ambiguous_cited_keys_are_blocked(self):
         bib = self.work / 'valid.bib'
         bib.write_text('@book{Li:2025-A, title={甲}, year={2025}}\n'

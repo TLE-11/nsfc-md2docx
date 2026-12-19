@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import unquote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -141,9 +142,11 @@ def _normalize_scripts(node, inside=None):
         node[:] = output
 
 
-def _pandoc_json(pandoc, text, hook=None):
-    result = subprocess.run([pandoc, '--from', PANDOC_FROM, '--to', 'json'],
-                            input=text.encode('utf-8'), stdout=subprocess.PIPE)
+def _pandoc_json(pandoc, text, hook=None, log=None):
+    cmd = [pandoc, '--from', PANDOC_FROM, '--to', 'json']
+    if log:
+        cmd.extend(['--log', str(log)])
+    result = subprocess.run(cmd, input=text.encode('utf-8'), stdout=subprocess.PIPE)
     if result.returncode:
         sys.exit('[pipe] pandoc 解析 Markdown 失败（退出码 %d）' % result.returncode)
     return json.loads(result.stdout, object_hook=hook)
@@ -157,6 +160,28 @@ def _nodes(node, kind):
         if node.get('t') == kind:
             yield node['c']
         yield from _nodes(node.get('c'), kind)
+
+
+def _check_footnotes(pandoc, text, blocks, diagnostics, strict):
+    """重复定义会被 Pandoc 覆盖，缺定义的脚注则以普通文本进入成品。"""
+    def markers(content):
+        return {m for s in _nodes(content, 'Str') for m in re.findall(r'\[\^[^\[\]\s\\]+\]', s)}
+
+    duplicates = sorted({'[^%s]' % d['contents'] for d in diagnostics
+                         if d['type'] == 'DuplicateNoteReference'})
+    missing = markers(blocks)
+    if missing:
+        # \[^1] 在 Str 中也显示成 [^1]。仅遇到歧义时重读去掉转义符号的副本，
+        # 仍由 Pandoc 区分正文、代码、链接地址和实际生效的脚注定义。
+        probe = re.sub(r'(?<!\\)((?:\\\\)*)\\[\[\]^]', r'\1X', text)
+        if probe != text:
+            missing.intersection_update(markers(_pandoc_json(pandoc, probe)['blocks']))
+    for issue, markers in [('脚注定义重复', duplicates), ('脚注缺少定义', sorted(missing))]:
+        if markers:
+            message = issue + '：' + '、'.join(markers[:5])
+            if strict:
+                sys.exit('[strict] ' + message)
+            print('[pipe] 注意：' + message, file=sys.stderr)
 
 
 def _original_headings(pandoc, raw, text):
@@ -237,6 +262,9 @@ def parse_markdown(text, bibliography=None, csl=None, strict=False, quiet=False,
             if re.match(r'\\(?:(?:re)?newcommand|providecommand|def|DeclareMathOperator)\b', value):
                 return node
         elif fmt == 'html':
+            if re.fullmatch(r'<br\s*/?>', value, re.I):
+                br = {'t': 'LineBreak'}
+                return br if node['t'] == 'RawInline' else {'t': 'Para', 'c': [br]}
             if not COMPARISON.fullmatch(value):
                 return node
         else:
@@ -245,7 +273,13 @@ def parse_markdown(text, bibliography=None, csl=None, strict=False, quiet=False,
         return literal if node['t'] == 'RawInline' else {'t': 'Para', 'c': [literal]}
 
     pandoc = which_pandoc()
-    document = _pandoc_json(pandoc, text, keep_text)
+    if '[^' in text and not quiet:
+        with tempfile.TemporaryDirectory(prefix='md2docx-notes-') as tmp:
+            log = Path(tmp) / 'pandoc.json'
+            document = _pandoc_json(pandoc, text, keep_text, log)
+            _check_footnotes(pandoc, text, document['blocks'], json.loads(log.read_bytes()), strict)
+    else:
+        document = _pandoc_json(pandoc, text, keep_text)
     if source and '⟦' in text:
         document = _restore_heading_ids(pandoc, document, source, text, keep_text)
     if '~' in text or SCRIPT_TAG.search(text):
@@ -299,6 +333,26 @@ def submission_issues(stats):
             count = value if isinstance(value, int) else len(value)
             issues.append('%s %d 处' % (label, count))
     return issues
+
+
+def check_image_paths(blocks, roots, strict):
+    """普通 Markdown 图片只查 Pandoc 实际搜索的相对路径，不递归猜文件名。"""
+    if len(roots) < 3:  # 源稿目录优先，至少两个附件目录才会有歧义
+        return
+    from pre import distinct_files
+
+    for url in dict.fromkeys(image[2][0] for image in _nodes(blocks, 'Image')):
+        if re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*:', url):
+            continue
+        name = unquote(url)
+        if os.path.isabs(name) or os.path.isfile(os.path.join(roots[0], name)):
+            continue
+        paths = distinct_files(os.path.abspath(os.path.join(d, name)) for d in roots[1:])
+        if len(paths) > 1:
+            message = '同名图片 %s 匹配多个文件，请明确指定路径：%s' % (name, '、'.join(paths))
+            if strict:
+                sys.exit('[strict] ' + message)
+            print('[pipe] 注意：%s。草稿选用 %s' % (message, paths[0]), file=sys.stderr)
 
 
 def export_pdf(soffice, docx):
@@ -397,6 +451,7 @@ def main():
         rp = [os.path.dirname(os.path.abspath(a.src))] + list(a.assets)
         document = parse_markdown(Path(pre_md).read_text(encoding='utf-8'),
                                   a.bibliography, a.csl, a.strict, source=a.src)
+        check_image_paths(document['blocks'], rp, a.strict)
         if a.math_mode == 'latex' and a.bibliography:
             from bibliography import capture_bibliography_math
             try:

@@ -299,16 +299,20 @@ class ConversionTests(unittest.TestCase):
     def test_chapter_numbers_and_reference_targets(self):
         text = ('# 1 引言\n\n$$a=0$$\n\n# 第2章 方法\n\n$$x=1$$\n\n'
                 '$$y=2 \\tag{2-1}$$\n\n# 第三章 结果\n\n$$z=3 \\tag{3-9}$$\n\n'
-                '根据式（2-1）和（3-9）可知。另见式**（2-1）**、式（**3-9**）。')
+                '根据式（2-1）和（3-9）可知。另见式**（2-1）**、式（**3-9**）。\n\n'
+                '由式（2.7）、（**2.8**）和（7a）可知。\n\n'
+                '$$b=4 \\tag{2.7}$$\n\n$$c=5 \\tag{2.8}$$\n\n$$d=6 \\tag{7a}$$')
         for mode in ('omml', 'latex'):
             with self.subTest(mode=mode):
-                tree, _, _ = self.convert('chapters', mode, text=text, number_style='chapter')
+                tree, _, _ = self.convert('chapters', mode, text=text, number_style='chapter', options=['--strict'])
                 self.assertEqual(numbered_equations(tree),
-                                 ['a=0（1-1）', 'x=1（2-1）', 'y=2（2-2）', 'z=3（3-1）'])
+                                 ['a=0（1-1）', 'x=1（2-1）', 'y=2（2-2）', 'z=3（3-1）',
+                                  'b=4（3-2）', 'c=5（3-3）', 'd=6（3-4）'])
                 self.assertIn('根据式（2-2）和（3-1）可知。另见式（2-2）、式（3-1）。', ''.join(tree.itertext()))
+                self.assertIn('由式（3-2）、（3-3）和（3-4）可知。', ''.join(tree.itertext()))
                 refs = [f.get(W + 'instr').split()[1] for f in tree.findall('.//w:fldSimple', NS)
                         if ' REF ' in f.get(W + 'instr', '')]
-                self.assertEqual(refs, ['eq_3', 'eq_4', 'eq_3', 'eq_4'])
+                self.assertEqual(refs, ['eq_3', 'eq_4', 'eq_3', 'eq_4', 'eq_5', 'eq_6', 'eq_7'])
 
     def test_chapter_numbering_uses_visible_level_one_headings(self):
         text = ('# 第一章 引言\n\n$$a=0$$\n\n::: {#details}\n\n# **第二章 方法** [@size]\n\n'
@@ -507,7 +511,7 @@ class ConversionTests(unittest.TestCase):
                     media = [data for path, data in parts.items() if path.startswith('word/media/')]
                     self.assertEqual(media, [target])
 
-    def test_ambiguous_wiki_images_protect_submission(self):
+    def test_ambiguous_images_protect_submission(self):
         assets = self.work / 'curves'
         current, old = assets / 'final/curve.png', assets / 'archive/curve.png'
         current.parent.mkdir(parents=True)
@@ -522,11 +526,17 @@ class ConversionTests(unittest.TestCase):
         pdf.write_bytes(b'previous PDF')
         old.parent.mkdir()
         old.write_bytes(PIXEL)
-        _, _, log = self.convert('curve', text=text, options=opts + ['--strict', '--pdf'], success=False)
-        for value in ('同名图片', str(current), str(old)):
-            self.assertIn(value, log)
-        self.assertEqual(out.read_bytes(), previous)
-        self.assertEqual(pdf.read_bytes(), b'previous PDF')
+        roots = ['--assets', str(current.parent), str(old.parent)]
+        for image, paths in [(text, opts), ('![](curve.png)', roots)]:
+            _, _, log = self.convert('curve', text=image, options=paths + ['--strict', '--pdf'], success=False)
+            for value in ('同名图片', str(current), str(old)):
+                self.assertIn(value, log)
+            self.assertEqual(out.read_bytes(), previous)
+            self.assertEqual(pdf.read_bytes(), b'previous PDF')
+
+        _, parts, log = self.convert('curve', text='![](curve.png)', options=roots)
+        self.assertIn('草稿选用 ' + str(current), log)
+        self.assertEqual([v for k, v in parts.items() if k.startswith('word/media/')], [target])
 
         # 即使附件根目录直接命中，也提示递归候选；草稿保留原有的根目录优先级。
         _, parts, log = self.convert('curve', text=text, options=opts + [str(current.parent)])
@@ -536,8 +546,9 @@ class ConversionTests(unittest.TestCase):
         _, parts, _ = self.convert('curve', text='![[final/curve.png]]', options=opts + ['--strict'])
         self.assertEqual([v for k, v in parts.items() if k.startswith('word/media/')], [target])
         (self.work / 'curve.png').write_bytes(PIXEL)
-        _, parts, _ = self.convert('curve', text=text, options=opts + ['--strict'])
-        self.assertEqual([v for k, v in parts.items() if k.startswith('word/media/')], [PIXEL])
+        doc, parts, _ = self.convert('curve', text=text + ' ![](curve.png)', options=roots + ['--strict'])
+        self.assertEqual(len(doc.findall('.//w:drawing', NS)), 2)
+        self.assertEqual({v for k, v in parts.items() if k.startswith('word/media/')}, {PIXEL})
 
     def test_overlapping_wiki_roots_and_hard_links_are_one_file(self):
         assets = self.work / 'overlap'
@@ -546,9 +557,10 @@ class ConversionTests(unittest.TestCase):
         second.parent.mkdir()
         first.write_bytes(PIXEL)
         os.link(first, second)
-        doc, _, _ = self.convert('shared', text='![[shared.png]]\n\n![[shared.png|80]]',
-                                 options=['--assets', str(assets), str(assets), str(first.parent), '--strict'])
-        self.assertEqual(len(doc.findall('.//w:drawing', NS)), 2)
+        doc, _, _ = self.convert('shared', text='![[shared.png]]\n\n![[shared.png|80]]\n\n![](shared.png)',
+                                 options=['--assets', str(assets), str(assets), str(first.parent),
+                                          str(second.parent), '--strict'])
+        self.assertEqual(len(doc.findall('.//w:drawing', NS)), 3)
 
     def test_note_image_relationship_and_content(self):
         src = self.work / 'note_image.md'
@@ -853,6 +865,37 @@ class ConversionTests(unittest.TestCase):
                 parts[part], count = re.subn(pattern, replacement, original, count=1, flags=re.S)
                 self.assertEqual(count, 1)
                 self.assert_verification_fails(src, parts, '[verify] 失败')
+
+    def test_numeric_values_and_line_breaks_survive_conversion(self):
+        src = self.work / 'quantities.md'
+        text = ('对照组 **15** mg/L，实验组 -0.75%。误差 ± 0.3 mg / mL。12<br />24。见注[^1]。\n\n'
+                '| 剂量 | 次数 |\n|---|---|\n| 5<br>10 | 3 |\n\n'
+                '[^1]: 复测 1.3e-5<br/>7。代码 `5<br>10`。')
+        body, notes = 'word/document.xml', 'word/footnotes.xml'
+        for mode in ('omml', 'latex'):
+            doc, parts, _ = self.convert(src.stem, mode, text, options=['--strict'])
+            self.assertEqual(len(doc.findall('.//w:br', NS)), 2)
+            self.assertEqual(len(doc.findall('.//w:tc//w:br', NS)), 1)
+            foot = ET.fromstring(parts[notes])
+            self.assertEqual(len(foot.findall('.//w:br', NS)), 1)
+            self.assertIn('5<br>10', ''.join(foot.itertext()))
+        # 保留所有汉字和公式，分别破坏数值、单位、正负号、换行和脚注中的指数。
+        for name, pattern, replacement in (
+                (body, b'>15<', b'>150<'), (body, b'mg/L', b'mg/mL'), (body, b'-0.75', b'0.75'),
+                (body, '±'.encode(), b''), (body, b'mg / mL', b'mg / L'),
+                (body, rb'<w:br\s*/>', b''), (notes, b'1.3e-5', b'1.3e-6')):
+            with self.subTest(pattern=pattern):
+                altered, count = re.subn(pattern, replacement, parts[name], count=1)
+                self.assertEqual(count, 1)
+                self.assert_verification_fails(src, {**parts, name: altered}, '数字或单位不符',
+                                               '--strict', '--math-mode', mode)
+
+        # 只改变单元格归属，数值、单位和顺序都不变。
+        self.assertIn(b'>10<', parts[body])
+        self.assertIn(b'>3<', parts[body])
+        moved = parts[body].replace(b'>10<', b'><', 1).replace(b'>3<', b'>10 3<', 1)
+        self.assert_verification_fails(src, {**parts, body: moved}, '所在单元格或脚注不符',
+                                       '--strict', '--math-mode', mode)
 
     def test_verifier_rejects_swapped_number_caches(self):
         _, parts, _ = self.convert('range_refs')
