@@ -42,9 +42,10 @@ PANDOC_FROM = ('markdown+tex_math_dollars-yaml_metadata_block'
                '-simple_tables-multiline_tables')
 
 # Pandoc 可能把两个不等式之间的文字解析成无属性值的 HTML 标签。
-# 限定为两个操作数和连接词，不展开真实标签、带属性的标记或注释。
+# 允许 y-x、Z-score 和 t 值，仍须带连接词，避免把 HTML 属性或注释转成正文。
 COMPARISON = re.compile(
-    r'<[\w.]+(?:\s+(?:and|or|then|[\u4e00-\u9fff]+)\s+|\s*[\u4e00-\u9fff]\s*)[\w.]+\s*>',
+    r'<[\w.]+(?:-[\w.]+)*(?:\s+(?:and|or|then|[\u4e00-\u9fff]+)\s+|\s*[\u4e00-\u9fff]\s*)'
+    r'[\w.]+(?:-[\w.]+)*(?:\s+[\u4e00-\u9fff]+)?\s*>',
     re.I)
 
 
@@ -98,7 +99,7 @@ def _range_text(inlines, index):
     # 两个波浪号都须紧邻数字，且中间有区间分隔符或汉字，避免改动 CO~2~ 和单个数字下标。
     if (re.search(r'\d[)）]?$', before) and re.match(r'[(（]?[+−-]?\d', after)
             and re.match(r'[(（]?[+−-]?\d', middle) and re.search(r'\d[)）]?$', middle)
-            and re.search(r'[,，、;；\u4e00-\u9fff]', middle)):
+            and re.search(r'[,，、;；/／|｜:：。×\u4e00-\u9fff]', middle)):
         return {'t': 'Str', 'c': '~' + sub['c'][0]['c'] + '~'}
     return None
 
@@ -265,7 +266,7 @@ def parse_markdown(text, bibliography=None, csl=None, strict=False, quiet=False,
             if re.fullmatch(r'<br\s*/?>', value, re.I):
                 br = {'t': 'LineBreak'}
                 return br if node['t'] == 'RawInline' else {'t': 'Para', 'c': [br]}
-            if not COMPARISON.fullmatch(value):
+            if node['t'] != 'RawInline' or not COMPARISON.fullmatch(value):
                 return node
         else:
             return node

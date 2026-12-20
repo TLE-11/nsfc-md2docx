@@ -11,15 +11,22 @@ TITLE = re.compile(r'^ {0,3}(?:\*\*|__)?([图表])[ \t]*([0-9]+)(?:\*\*|__)?[ \t
 # “折线图 7 张”“数据表 5 列”是数量，“表 5 列出结果”仍是引用。
 # 每个数字都单独检查，避免把“图 7 和 9 名专家”中的人数当作图号。
 # 复合单位可凭分隔符识别。独立单位按完整单词匹配，避免把 Mean 的首字母当作单位。
-MEASURE = (r'(?:[A-Za-zµμΩ]+[ \t]*(?:[/·][ \t]*[A-Za-zµμΩ]|[%％])'
+MEASURE = (r'(?:[A-Za-zµμΩ]+[ \t]*(?:[/·][ \t]*[A-Za-zµμΩ]+|[%％])'
            r'|(?:[afpnuµμmcdhkMGTPE]?(?:[mgsAlLMKWJVCFHNSTΩU]|Hz|Pa|mol|cd|eV|Wh|Ah|rad|bit|bps|Da|IU)'
            r'|[kKMGTPE]i?B|dB[mA]?|min|h|rpm|ppm|ppb|mmHg|cmH2O)(?![A-Za-z]))')
+# 「图 7（A）」是分图引用，括号内单个英文字母不能直接判为单位。
+PAREN_UNIT = r'[(（][ \t]*(?![A-Za-z][ \t]*[)）])(?:[%％‰℃℉]|°[CF]|' + MEASURE + r')[ \t]*[)）]'
 QUANTITY = (r'(?:[张幅份个项条页种次套行年月日点人台篇件秒%％‰℃℉°]|名(?!称|为)|位(?!于|置)|'
             r'例(?!如)|列(?!出|举|明|示|有|为|入)|组(?!成)|米(?!氏)|克(?!服)|升(?!高|降|级)|'
             r'[千兆分厘毫微纳皮](?:[米克升秒伏安瓦帕]|赫兹)|公里|公斤|摄氏度|分钟|小时|分贝|'
-            r'[×·*xX][ \t]*10|[eE][+−-]?\d|' + MEASURE + ')')
-ITEM = (r'(?:\*\*[0-9]+\*\*|__[0-9]+__|[0-9]+)(?![0-9A-Za-z]|[.．–—－-][0-9])'
-        r'(?!(?:\*\*|__)?' + pre.REF_SPACE + r'(?:\*{1,2}|_{1,2})?' + QUANTITY + ')')
+            r'[×·*xX][ \t]*10|[eE][+−-]?\d|' + MEASURE + '|' + PAREN_UNIT + ')')
+# 先看完当前数字所在的量，不能把「9~15 mg/L」的起点或「9,000」的首位当成图号。
+# 单纯的「图 7~9」仍按并列引用处理，后面再接「与 9 mg/L」也只保护最后的量。
+GAP = r'(?:\*\*|__)?' + pre.REF_SPACE + r'(?:\*{1,2}|_{1,2})?'
+VALUE_SUFFIX = r'(?:,\d{3}(?!\d)|[.．]\d|' + GAP + r'(?:[±∓]|\+/-|-/\+|' + QUANTITY + '))'
+MEASURE_RANGE = GAP + r'[~～至–—－-]' + GAP + r'[+−-]?[0-9]+' + VALUE_SUFFIX
+ITEM = (r'(?:\*\*[0-9]+\*\*|__[0-9]+__|[0-9]+)(?![0-9A-Za-z]|[–—－-][0-9])'
+        r'(?!' + VALUE_SUFFIX + '|' + MEASURE_RANGE + ')')
 # 允许首项连同“图”一起加粗，如 **图 7**、**9**。只替换数字，保留原标记。
 SERIES = ITEM + r'(?:(?:\*\*|__)?' + pre.REF_SPACE + r'[、和及与或至~～]' + pre.REF_SPACE + ITEM + r')*'
 # 已有 Markdown 链接保留自己的跳转目标，不在链接内嵌套 REF 域。
@@ -27,7 +34,7 @@ SERIES = ITEM + r'(?:(?:\*\*|__)?' + pre.REF_SPACE + r'[、和及与或至~～]'
 REFERENCE = re.compile(
     pre.REF_LITERAL + r'|https?://[^\s，。；]+'
     r'|(?P<kind>(?<![地视意蓝草截插试版拼绘构附])图|(?<![列代发报填制图附手钟仪])表)'
-    + pre.REF_SPACE + SERIES, re.M)
+    + pre.REF_AFTER_NAME + SERIES, re.M)
 TOKEN = re.compile(r'⟦CAP(SEQ|REF):(Figure|Table):([0-9]+)⟧')
 
 

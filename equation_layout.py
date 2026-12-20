@@ -279,17 +279,46 @@ def container_width(node, page, inherited=None):
     return page
 
 
-def fit_images(p, inlines, page_width, page_height, style_id, inherited):
+def list_indents(xml):
+    """按编号实例和级别取缩进。只覆盖起始序号时仍沿用抽象编号的缩进。"""
+    root = minidom.parseString(xml).documentElement
+    levels = {}
+    for abstract in children(root, 'w:abstractNum'):
+        levels[abstract.getAttribute('w:abstractNumId')] = {
+            level.getAttribute('w:ilvl'): child(child(level, 'w:pPr'), 'w:ind')
+            for level in children(abstract, 'w:lvl')}
+    result = {}
+    for num in children(root, 'w:num'):
+        ref = child(num, 'w:abstractNumId')
+        if ref is None:
+            continue
+        num_id = num.getAttribute('w:numId')
+        for level, indent in levels.get(ref.getAttribute('w:val'), {}).items():
+            result[num_id, level] = indent
+        for override in children(num, 'w:lvlOverride'):
+            indent = child(child(child(override, 'w:lvl'), 'w:pPr'), 'w:ind')
+            if indent is not None:
+                result[num_id, override.getAttribute('w:ilvl')] = indent
+    return result
+
+
+def fit_images(p, inlines, page_width, page_height, style_id, inherited, indents):
     """按版心和段落格式容纳行内图片，保留原有文字、链接和图片关系。"""
     ppr = child(p, 'w:pPr')
     direct = child(ppr, 'w:ind')
     base = inherited(style_id, 'w:pPr', 'w:ind')
+    num = child(ppr, 'w:numPr') or inherited(style_id, 'w:pPr', 'w:numPr')
+    num_id, level = child(num, 'w:numId'), child(num, 'w:ilvl')
+    listed = indents.get((num_id.getAttribute('w:val'), level.getAttribute('w:val') if level else '0')) if num_id else None
     em = number(inherited(style_id, 'w:rPr', 'w:sz'), 'w:val', 24) / 2
 
     def indent(*names):
-        for props in (direct, base):
+        for props in (direct, listed, base):
             if props is None:
                 continue
+            # 列表的悬挂缩进只给序号用，图片从列表正文位置开始，不再叠加样式首行缩进。
+            if 'w:firstLine' in names and (props.hasAttribute('w:hanging') or props.hasAttribute('w:hangingChars')):
+                return 0
             for name in names:
                 if props.hasAttribute(name + 'Chars'):
                     return number(props, name + 'Chars') * em / 100
@@ -310,11 +339,14 @@ def fit_images(p, inlines, page_width, page_height, style_id, inherited):
     # 行内图片不能跨页。除段前段后外，给文字基线留一个字号，表格另留一行表头。
     gap = sum(float(spacing_value(attr) or 0) for attr in ('w:before', 'w:after'))
     vertical = page_height - gap / 20 - em
+    if p.ownerDocument.documentElement.tagName == 'w:footnotes':
+        # 脚注还要容纳正文引用行、分隔线和间距，按版心和字号保守预留。
+        vertical -= max(6 * em, .1 * page_height)
     if p.parentNode.tagName == 'w:tc':
         vertical -= 2 * em
     first = max(0, indent('w:firstLine'))
     # 独立图片沿用正文或紧凑段落时会多缩进两字符，不能把这个缩进叠加到满宽图片上。
-    if (first and child(ppr, 'w:numPr') is None
+    if (first and num is None
             and not (direct and (direct.hasAttribute('w:firstLine') or direct.hasAttribute('w:firstLineChars')))
             and not any(p.getElementsByTagName(tag) for tag in ('m:oMath', 'w:footnoteReference', 'w:endnoteReference'))
             and not any(text(t).strip() for t in p.getElementsByTagName('w:t'))):
@@ -367,7 +399,7 @@ def fit_images(p, inlines, page_width, page_height, style_id, inherited):
             size.setAttribute('cy', str(height))
 
 
-def layout_equations(xml, styles_xml, page_width=415.6, page_height=697.9):
+def layout_equations(xml, styles_xml, page_width=415.6, page_height=697.9, indents=None):
     doc, styles = minidom.parseString(xml), minidom.parseString(styles_xml)
     style_map = {s.getAttribute('w:styleId'): s for s in styles.getElementsByTagName('w:style')}
     default_style = next((sid for sid, s in style_map.items() if s.getAttribute('w:type') == 'paragraph'
@@ -407,7 +439,7 @@ def layout_equations(xml, styles_xml, page_width=415.6, page_height=697.9):
             if style is not None and style_id not in style_map:
                 ppr.removeChild(style)
                 style_id = ''
-            fit_images(p, pictures, widths[p], heights[p], style_id or default_style, inherited)
+            fit_images(p, pictures, widths[p], heights[p], style_id or default_style, inherited, indents or {})
         if style_id not in ('EquationNumbered', 'EquationPara'):
             continue
         displays = children(p, 'm:oMathPara')

@@ -20,7 +20,7 @@ import tempfile
 import zipfile
 from xml.dom import minidom
 
-from equation_layout import LayoutError, document_width, document_height, layout_equations
+from equation_layout import LayoutError, document_width, document_height, layout_equations, list_indents
 from make_reference import FONT_PROFILES, add_equation_styles
 
 
@@ -667,8 +667,11 @@ def main():
         except ValueError as error:
             sys.exit('[post] %s' % error)
         try:
+            indents = {}
+            if 'word/numbering.xml' in zin.namelist() and any('<wp:inline' in xml for xml in changed.values()):
+                indents = list_indents(zin.read('word/numbering.xml'))
             for name, xml in changed.items():
-                xml, count = layout_equations(xml, styles, width, height)
+                xml, count = layout_equations(xml, styles, width, height, indents)
                 wrapped += count
                 changed[name] = xml.encode('utf-8')
             fix_note_images(zin, changed)

@@ -12,6 +12,19 @@ M = '{http://schemas.openxmlformats.org/officeDocument/2006/math}'
 CELL = '\x1f'
 NOTE = '\x1e'
 OBJECT = '\ufffc'  # 隔开被排除的内容，例如 5、公式和后面的英文单词。
+WIKI = '⟦WIKIIMAGE⟧'
+
+
+def source_literals(text):
+    """清点时在 Markdown 解析之前保护连续区间和比较条件，避免重复写出端的误解析。"""
+    # 先占位，在 Pandoc 展开脚注后按图片实际出现的次数计数。
+    text = re.sub(r'!\[\[[^\]]*\]\]', WIKI, text)
+    # 只保护成对的区间。CO~2~ 和 x1~2~3 仍应按 Markdown 的下标语法处理。
+    text = re.sub(r'(?<=\d)~([+−-]?\d[^\s~]*?[/／、，,；;×:：。|｜\u4e00-\u9fff][^\s~]*?\d)~(?=[+−-]?\d)',
+                  r'&#126;\1&#126;', text)
+    # 普通变量后的比较式可能会被读作 HTML。保留代码、公式、真正的标签和链接地址。
+    return re.sub(r'(?<=\w)<(?=[\w.-]+\s+(?:且|或|和|and|or|then)\s+[\w. -]+>\s*[\w.+−-])',
+                  '&lt;', text, flags=re.I)
 
 
 def markdown_model(text, bibliography=None, csl=None, number='all', number_captions=False, source=None):
@@ -33,7 +46,7 @@ def markdown_model(text, bibliography=None, csl=None, number='all', number_capti
                 labels[key] = None if key in labels else old
         return '$$' + value + '$$'
 
-    text = pre.map_math(text, display, lambda s: '$' + s + '$')
+    text = pre.map_math(text, display, lambda s: '$' + s + '$', source_literals)
     # 中文符号标签不是可见正文。缺失、重复或禁用编号时，成品仍应保留原文。
     if labels:
         def skip_resolved(m):
@@ -44,15 +57,13 @@ def markdown_model(text, bibliography=None, csl=None, number='all', number_capti
             return OBJECT + old + OBJECT
         text = pre.map_references(text, pre.REF_RE, skip_resolved)
     text = pre.separate_figures(text)
+    # 只按题注出现的顺序记录旧号。原稿保留原数值，不能用转换器的引用匹配结果替换。
+    titles = model['caption_numbers'] = {}
     if number_captions:
-        # 从原稿算出允许变化的图表数字，不能凭成品中的 REF 域认定一处改写是合法的。
-        text = captions.prepare(text, {})
-
-    def skip_wiki_image(match):
-        model['wiki_images'] += 1
-        # 保留段内位置，否则相邻的普通图片会被误认为独立插图，额外生成题注。
-        return OBJECT
-    text = pre.map_noncode(text, lambda s: re.sub(r'!\[\[[^\]]*\]\]', skip_wiki_image, s))
+        def remember(kind, old):
+            titles.setdefault(captions.KINDS[kind], []).append(old)
+            return old
+        text = captions.separate_titles(text, remember)
 
     def visit(node, script=None):
         if isinstance(node, list):
@@ -73,12 +84,11 @@ def markdown_model(text, bibliography=None, csl=None, number='all', number_capti
         if kind in ('Superscript', 'Subscript'):
             return visit(content, kind.lower())
         if kind == 'Str':
-            if number_captions:
-                content = captions.TOKEN.sub(r'\3', content)
+            if WIKI in content:
+                model['wiki_images'] += content.count(WIKI)
+                content = content.replace(WIKI, OBJECT)
             if script:
                 model['scripts'].extend((script, c) for c in content if not c.isspace())
-            # 保留可见的尖括号文本，中文逐字比对无法发现其中的字母或数字丢失。
-            model['angles'].extend(re.findall(r'<[^<>]+>', content))
             return content
         if kind in ('Code', 'CodeBlock'):
             return OBJECT
@@ -102,10 +112,12 @@ def markdown_model(text, bibliography=None, csl=None, number='all', number_capti
         return visit(content, script)
 
     model['text'] = visit(parse_markdown(text, bibliography, csl, quiet=True, source=source)['blocks'])
+    # 带空格的比较式可能分散到多个 Str 节点。
+    model['angles'] = re.findall(r'<[^<>\n]+>', model['text'])
     return model
 
 
-def docx_text(parts, scripts=None, equation_tags=None):
+def docx_text(parts, scripts=None, equation_tags=None, caption_numbers=None):
     """按阅读顺序展开脚注。自动编号和引用的实际域值另由 verify 检查。"""
     notes = {}
     for filename, tag in (('word/footnotes.xml', 'footnote'),
@@ -121,10 +133,18 @@ def docx_text(parts, scripts=None, equation_tags=None):
             return ' '
         if node.tag == W + 'br':
             return '\n'
-        if equation_tags and node.tag == W + 'fldSimple':
+        if node.tag == W + 'fldSimple':
             command = node.get(W + 'instr', '').split()
-            if len(command) >= 2 and command[0] == 'REF' and command[1] in equation_tags:
+            if equation_tags and len(command) >= 2 and command[0] == 'REF' and command[1] in equation_tags:
                 return OBJECT + equation_tags[command[1]] + OBJECT
+            # 仅在有真实编号域、书签和显示值相符时还原旧号。普通文字永远原样比对。
+            if caption_numbers and len(command) >= 2:
+                value = ''.join(node.itertext())
+                if value.isdecimal():
+                    for kind, originals in caption_numbers.items():
+                        if (0 < int(value) <= len(originals) and command[:2] in
+                                (['SEQ', kind], ['REF', captions.bookmark(kind, value)])):
+                            return originals[int(value) - 1]
         if node.tag == W + 'p':
             style = node.find(W + 'pPr/' + W + 'pStyle')
             if style is not None and style.get(W + 'val') == 'SourceCode':

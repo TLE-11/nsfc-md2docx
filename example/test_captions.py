@@ -110,6 +110,26 @@ class CaptionTests(unittest.TestCase):
                                  + ['cap_fig_1', 'cap_tbl_1', 'cap_fig_2', 'cap_fig_1', 'cap_tbl_2',
                                     'cap_fig_1', 'cap_tbl_2', 'cap_fig_1'] + ['cap_fig_1'] * 4)
 
+    def test_ranges_and_uncertainties_are_not_reference_numbers(self):
+        text = ('图 7 与 9,000 个样本。图 7 与 **9** ± 0.2 mg/L。图 7 与 9~15 mg/L。\n\n'
+                '表 7 和 9 至 15.5 ℃。表 7 与 12～15 人。图 7 与 9,000,000。\n\n'
+                '图 7~9 与 9~15 mg/L。图 7 至 9 和 9±1。图 7 与 9 分别给出结果。\n\n'
+                '图 7 与 9~15（mg/L）。图 7 与 9 +/- 0.2 mg/L。图 7 与 9 ∓ 1。见图 7（A）。\n\n'
+                '图 7：甲\n图 9：乙\n表 7：丙')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                doc, _ = self.convert(text, '--number-captions', '--strict', '--math-mode', mode)
+                paragraphs = [''.join(p.itertext()) for p in doc.iter(W + 'p')]
+                self.assertEqual(paragraphs[:4], [
+                    '图 1 与 9,000 个样本。图 1 与 9 ± 0.2 mg/L。图 1 与 9~15 mg/L。',
+                    '表 1 和 9 至 15.5 ℃。表 1 与 12～15 人。图 1 与 9,000,000。',
+                    '图 1~2 与 9~15 mg/L。图 1 至 2 和 9±1。图 1 与 2 分别给出结果。',
+                    '图 1 与 9~15（mg/L）。图 1 与 9 +/- 0.2 mg/L。图 1 与 9 ∓ 1。见图 1（A）。'])
+                refs = [f.get(W + 'instr').split()[1] for f in doc.iter(W + 'fldSimple')
+                        if ' REF ' in f.get(W + 'instr')]
+                self.assertEqual(refs, ['cap_fig_1'] * 3 + ['cap_tbl_1'] * 2 + ['cap_fig_1']
+                                 + ['cap_fig_1', 'cap_fig_2'] * 3 + ['cap_fig_1'] * 4)
+
     def test_soft_wrapped_references_and_quantities(self):
         text = ('如图 7、\n9 所示。另见表\n5。\n\n'
                 '结合图 7 和 9 名专家的评分，参照表 5 与 11 位评审的意见。'
@@ -137,6 +157,25 @@ class CaptionTests(unittest.TestCase):
         fields = list(first.iter(W + 'fldSimple'))
         self.assertEqual([f.get(W + 'instr').split()[1] for f in fields], ['cap_fig_1', 'cap_fig_2'] * 2)
         self.assertTrue(all(f.find('.//' + W + 'b') is not None for f in fields))
+
+    def test_bold_names_numbers_and_entire_references(self):
+        text = ('由**公式**（7）算得，结果见**图** 7 和**表** 9。\n\n'
+                '由公式（**7**）算得，结果见图 **7** 和表 **9**。\n\n'
+                '由**公式（7）**算得，结果见**图 7** 和**表 9**。\n\n'
+                '见[**图** 7 和**公式**（7）](https://example.org) 与 `**表** 9`。\n\n'
+                '图 7：甲\n表 9：乙\n\n$$x=1 \\tag{7}$$')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                doc, _ = self.convert(text, '--number-captions', '--strict', '--math-mode', mode)
+                paragraphs = list(doc.iter(W + 'p'))
+                for p, bold in zip(paragraphs, ['公式图表', '111', '公式（1）图 1表 1']):
+                    self.assertEqual(''.join(p.itertext()), '由公式（1）算得，结果见图 1 和表 1。')
+                    fields = [f.get(W + 'instr').split()[1] for f in p.iter(W + 'fldSimple')]
+                    self.assertEqual(fields, ['eq_1', 'cap_fig_1', 'cap_tbl_1'])
+                    self.assertEqual(''.join(''.join(r.itertext()) for r in p.iter(W + 'r')
+                                             if r.find(W + 'rPr/' + W + 'b') is not None), bold)
+                self.assertEqual(''.join(paragraphs[3].itertext()), '见图 7 和公式（7） 与 **表** 9。')
+                self.assertIsNone(paragraphs[3].find('.//' + W + 'fldSimple'))
 
     def test_strict_rejects_missing_group_member_and_colliding_manual_caption(self):
         for text, issue in [('见图7、9。\n\n图7：结果', '找不到图 9'),
