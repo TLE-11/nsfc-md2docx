@@ -848,6 +848,19 @@ class ConversionTests(unittest.TestCase):
                 self.assertIn('（3）', ''.join(tree.itertext()))
                 self.assertIn('（2）', ''.join(notes.itertext()))
 
+    def test_reused_footnote_expands_all_references(self):
+        text = ('结果甲[^a]，结果乙[^a]。\n\n图 7：方法\n\n表 9：数据\n\n'
+                '$$x=1 \\tag{7} \\label{eq:x}$$\n\n'
+                '[^a]: 见式（7）与式\\eqref{eq:x}、图 7 和表 9。样本为 9,000 个。')
+        for mode in ('omml', 'latex'):
+            with self.subTest(mode=mode):
+                _, parts, _ = self.convert('reuse_note', mode, text, options=['--number-captions', '--strict'])
+                notes = ET.fromstring(parts['word/footnotes.xml'])
+                targets = [[f.get(W + 'instr').split()[1] for f in n.iter(W + 'fldSimple')]
+                           for n in notes if n.find('.//w:footnoteRef', NS) is not None]
+                self.assertEqual(targets, [['eq_1', 'eq_1', 'cap_fig_1', 'cap_tbl_1']] * 2)
+                self.assertEqual(''.join(notes.itertext()).count('9,000'), 2)
+
     def test_verifier_rejects_lost_prose_and_references(self):
         src = self.work / 'prose_and_refs.md'
         _, parts, _ = self.convert(src.stem, number_style='chapter', text=(
@@ -896,6 +909,28 @@ class ConversionTests(unittest.TestCase):
         moved = parts[body].replace(b'>10<', b'><', 1).replace(b'>3<', b'>10 3<', 1)
         self.assert_verification_fails(src, {**parts, body: moved}, '所在单元格或脚注不符',
                                        '--strict', '--math-mode', mode)
+
+    def test_verifier_rejects_measurements_even_if_preparation_made_them_refs(self):
+        src = self.work / 'measured.md'
+        text = ('图 7 与 9~15 mg/L。图 7 与 9 ± 0.2 mg/L。图 7 与 9,000 个样本。\n\n'
+                '图 7 与 9~15（mg/L）。图 7 与 9 +/- 0.2。图 7 与 9～15\u202fmg/L。\n\n'
+                '另见图 7 和 9。\n\n图 7：甲\n图 9：乙')
+        _, parts, _ = self.convert(src.stem, text=text, options=['--number-captions', '--strict'])
+        body = 'word/document.xml'
+        ref = re.search(rb'<w:fldSimple w:instr=" REF cap_fig_2 .*?</w:fldSimple>', parts[body])[0]
+        # 模拟预处理和成品一起出错，错误域有合法书签、正确的缓存和对应的中间标记。
+        prepared = src.with_suffix('.pre.md')
+        subprocess.run([sys.executable, str(self.repo / 'pre.py'), str(src), str(prepared),
+                        '--number-captions'], check=True, capture_output=True)
+        clean = prepared.read_text(encoding='utf-8')
+        for value in ('9~15', '9 ±', '9,000', '9~15（', '9 +/-', '9～15'):
+            with self.subTest(value=value):
+                prepared.write_text(clean.replace(value, '⟦CAPREF:Figure:2⟧' + value[1:], 1), encoding='utf-8')
+                wrong = b'</w:t></w:r>' + ref + b'<w:r><w:t xml:space="preserve">' + value[1:].encode()
+                self.assertIn(value.encode(), parts[body])
+                altered = parts[body].replace(value.encode(), wrong, 1)
+                self.assert_verification_fails(src, {**parts, body: altered}, '图表编号改变了正文数字',
+                                               '--number-captions', '--prepared-md', str(prepared))
 
     def test_verifier_rejects_swapped_number_caches(self):
         _, parts, _ = self.convert('range_refs')

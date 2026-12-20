@@ -95,10 +95,13 @@ def check_images(pdf, expected_widths, table=False):
         return {'visible_widths_pt': widths, 'visible_heights_pt': heights}
 
 
-def check_tall_image(pdf):
+def check_tall_image(pdf, footnote=False):
     """核对整张长图的可见高度，PDF 对象本身可能比页面还高。"""
     import pdfplumber
     with pdfplumber.open(pdf) as document:
+        if footnote:
+            assert len(document.pages) == 1, '短正文和脚注长图应同页'
+            assert 'Start.' in document.pages[0].extract_text(), '正文丢失'
         images = [(p, img) for p in document.pages for img in p.images]
         assert len(images) == 1, '长图丢失或重复'
         page, img = images[0]
@@ -187,6 +190,13 @@ def main():
         pdf = convert_render('image_body', 'Figure results.\n\n![](plot.png){width=800px}\n\n'
                              '[Source](https://example.com/source) ![](plot.png){width=80px} Tail 123.\n')
         results['image_body'] = check_images(pdf, [415, 60])
+        # 每级列表正文再缩进 36 pt，悬挂序号和正文样式的首行缩进都不能重复扣除。
+        pdf = convert_render('image_list', '1. ![](plot.png){width=80px}\n'
+                             '    1. ![](plot.png){width=800px}\n'
+                             '        1. Nested\n'
+                             '            1. ![](plot.png){width=800px}\n\n'
+                             '[Source](https://example.com/source) Tail 123.\n')
+        results['image_list'] = check_images(pdf, [60, 343.6, 271.6])
         # 普通 Word 模板缺少 Pandoc 首段和表格样式，BodyText 只设段距，从 Normal 继承固定行距。
         fixed = out / 'fixed-line-reference.docx'
         with zipfile.ZipFile(reference) as z, zipfile.ZipFile(fixed, 'w') as target:
@@ -213,10 +223,13 @@ def main():
         results['image_tall'] = check_tall_image(convert_render('image_tall', 'Start.\n\n' + tall + '\n\nEnd.'))
         results['table_tall'] = check_tall_image(convert_render(
             'table_tall', '| Step | Diagram |\n|---|---|\n| ' + tall + ' | Text |\n'))
+        results['footnote_tall'] = check_tall_image(convert_render(
+            'footnote_tall', 'Start.[^image]\n\n[^image]: ' + tall + '\n'), footnote=True)
         results['image_links'] = check_picture_links(convert_render(
             'image_links', '[![](plot.png)](https://example.org/a)\n\n'
             '[![](plot.png) Details](https://example.org/b)\n\n[![](plot.png)](#target)\n\n# Target'))
-        for name in ('image_table', 'image_body', 'image_fixed_line', 'image_tall', 'table_tall', 'image_links'):
+        for name in ('image_table', 'image_body', 'image_list', 'image_fixed_line',
+                     'image_tall', 'table_tall', 'footnote_tall', 'image_links'):
             print('PASS', name, results[name], flush=True)
 
         for name, content, ref, numbering, terms in cases:

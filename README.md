@@ -108,9 +108,10 @@ python3 md2docx.py example/submission.md -o /tmp/submission.docx --strict --numb
 - Manual equation references also support dotted tags and letter suffixes, such as `式（2.7）` for `\tag{2.7}` and `式（7a）` for `\tag{7a}`.
 - Use `<br>`, `<br/>` or `<br />` to insert line breaks in paragraphs, table cells and footnotes. A cell containing `5<br>10` shows two separate numbers. Line heights vary by font, so put records that need to align across columns in separate rows. Code keeps the literal tags.
 - For superscripts and subscripts, use `10<sup>6</sup>` and `CO<sub>2</sub>`. Keep each pair of tags in the same paragraph and formatting context. Use one inline equation for nested scripts or expressions containing math.
-- Images shrink proportionally to fit the paragraph or table cell width and the available page height. Image links such as `[![](plot.png)](https://example.org/data)` remain clickable in PDF previews.
+- Images shrink proportionally to fit the paragraph, list indentation, table cell and available page height. Tall images in footnotes leave room for the text and separator above them. Check final pagination in your target application. Image links such as `[![](plot.png)](https://example.org/data)` remain clickable in PDF previews.
 - Internal links keep the original heading ID. For example, `[Details](#图-7-分析)` still points to `# 图 7 分析` after the heading changes to 图 1 分析. Missing or duplicate bookmarks trigger a warning in drafts and stop conversion with `--strict`.
-- Figure and table references can span a soft line break. In `图 7 和 9 名专家` and `图 7 与 9 mg/L`, only the figure number changes. Check uncommon units manually. Conditions like `p<α 且 z >0` and paired ranges like `20~30℃，湿度40~60%` keep their symbols. Use `\~` for a literal tilde in ambiguous text.
+- Figure and table references can span a soft line break. In `图 7 和 9 名专家`, `图 7 与 9 ± 0.2 mg/L` and `图 7 与 9,000 个样本`, only the figure number changes. Check uncommon units manually. Conditions like `x<y 且 y-x>2` and paired ranges like `20~30℃/40~55℃` keep their symbols. Use `\~` for a literal tilde in ambiguous text.
+- You can bold just the name in a reference, as in `**公式**（7）`, `**图** 7` or `**表** 9`.
 - Set an Obsidian embed's width in pixels with `![[plot.png|80]]` to keep its aspect ratio. Use `![[plot.png|120x90]]` to set both dimensions. Text aliases leave the size unchanged.
 - Cite with `[@size]` or `\cite{size,unit}`. With `--bibliography refs.bib`, citeproc lists the cited entries under the final heading or adds `参考文献`. The default style uses author and year. Supply `--csl numeric.csl` for a custom style. In LaTeX mode, use inline math in bibliography entries.
 
@@ -119,7 +120,7 @@ Drafts can include missing Obsidian images, `【图占位…】` placeholders an
 Draft mode warns about the following conflicts. Strict mode stops before replacing existing outputs.
 
 - An image matches several distinct files under `--assets`. Markdown images use the given relative path. Obsidian embeds such as `![[curve.png]]` also search subdirectories. Use an explicit path such as `![](final/curve.png)`. A direct match relative to the Markdown file takes priority. Multiple paths to the same file count once.
-- A footnote is missing its definition or has multiple definitions. You can reuse `[^a]` as long as there is one `[^a]: Note`.
+- A footnote is missing its definition or has multiple definitions. You can reuse `[^a]` as long as there is one `[^a]: Note`. Equation, figure and table references are checked in every copy of the note.
 - A misplaced separator hides a citation in a group. Use `[@size; @unit]` or `\cite{size,unit}`.
 - A cited key identifies different entries in the bibliography. Identical parsed entries and unused keys are allowed.
 - A manual image caption duplicates a generated number with `--number-captions`. Keep numbered captions on separate lines and check any ambiguous wording.
@@ -256,6 +257,7 @@ Checks:
   Pandoc document tree, with footnotes expanded in reading order; code, math and
   link destinations excluded) — catches swallowed paragraphs
 - numbers, signs, exponents and adjacent units in reading order, including table cell and footnote boundaries. A mismatch stops conversion even without `--strict`. This check excludes math and code. Automatic numbering and references are handled separately.
+- with caption numbering on, the verifier checks measurements against the values displayed in Word before mapping caption fields back to their original numbers. This catches an incorrect reference even when it points to a valid figure.
 - visible angle-bracket text, hyperlinks, footnote references and REF field targets, counts and cached values
 - image counts and missing Obsidian image names and occurrences. The pipeline also follows image relationships and compares embedded PNG, JPEG and GIF files from Obsidian links with the original files by SHA-256
 - equation-number continuity and counts for the selected numbering mode, plus caption bookmarks, targets and displayed numbers when caption numbering is enabled

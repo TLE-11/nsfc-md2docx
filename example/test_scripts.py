@@ -67,8 +67,9 @@ class ScriptTests(unittest.TestCase):
                 self.assertEqual(self.out.read_bytes(), previous)
 
     def test_conditions_and_numeric_ranges_in_prose_tables_and_notes(self):
-        condition = '判断 p<α 且 z >0。'
-        ranges = '工作温度20~30℃，湿度40~60%。'
+        condition = ('判断 p<α 且 z >0。当 x<y 且 y-x>2 时保留样本。'
+                     '当 p<α 且 Z-score>1.96 或 p<α 且 t 值>2 时复核。a<b 且 b-a>5。')
+        ranges = '工作温度20~30℃，湿度40~60%。低温和高温20~30℃/40~55℃。1~2／3~4。'
         sentence = condition + ranges
         text = (sentence + '\n\n| 项目 | 条件 |\n|---|---|\n| 甲 | ' + sentence + ' |\n\n'
                 '第1~3组与第4~6组，取值-1.2~-0.8、2.3~4.5；x<y and z > 0。见注[^a]。\n\n'
@@ -88,7 +89,9 @@ class ScriptTests(unittest.TestCase):
     def test_ranges_keep_scripts_strikeout_code_and_link_targets(self):
         text = ('CO~2~、H<sub>2</sub>O、x1~2~3，~~旧值~~。'
                 '[1~3、5~7](https://example.org/1~3,5~7) 和 `CO~2~`。'
-                '<span title="p and q">说明</span><!-- hidden --> 行内公式 $x_2$。')
+                '<span title="p and q">说明</span><!-- hidden --> 行内公式 $x_2$。'
+                '甲<input disabled checked><!-- p<α 且 t 值>2 -->乙。'
+                '代码 `x<y 且 y-x>2，20~30℃/40~55℃`。')
         for mode in ('omml', 'latex'):
             with self.subTest(mode=mode):
                 self.convert(text, mode)
@@ -97,6 +100,7 @@ class ScriptTests(unittest.TestCase):
                     doc = ET.fromstring(body)
                     self.assertEqual(script_runs(body), [('subscript', '2')] * 3)
                     self.assertIn('1~3、5~7 和 CO~2~。说明', ''.join(doc.itertext()))
+                    self.assertIn('甲乙。代码 x<y 且 y-x>2，20~30℃/40~55℃。', ''.join(doc.itertext()))
                     self.assertIn(b'https://example.org/1~3,5~7', z.read('word/_rels/document.xml.rels'))
                     struck = [r for r in doc.iter(W + 'r') if r.find(W + 'rPr/' + W + 'strike') is not None]
                     self.assertEqual([''.join(r.itertext()) for r in struck], ['旧值'])

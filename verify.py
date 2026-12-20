@@ -23,6 +23,8 @@ from xml.etree import ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import post  # noqa: E402
+import captions
+from md2docx import _nodes, parse_markdown
 from source_model import CELL, NOTE, OBJECT, W, markdown_model, docx_text
 
 
@@ -42,6 +44,33 @@ def cjk(t):
 # 数值可以跨多个不同字体的 run。先还原阅读顺序，再比较正负号、小数、指数和相邻单位。
 NUMBER = re.compile(r'(?:[+±∓−-][ \t\u00a0]*)?(?:\d+(?:[.,]\d+)*|\.\d+)(?:[eE][+−-]?\d+)?'
                     r'(?:[ \t\u00a0]*[a-zA-ZµμΩ℃℉°%％‰]+(?:[ \t\u00a0]*[/·][ \t\u00a0]*[a-zA-ZµμΩ]+)*)?')
+
+# 按可见原文提取计量值，独立于图号解析。即使错误的 REF 及其缓存、书签全部吻合，
+# 也不能让原稿的 9,000、9 ± 0.2 或 9~15 mg/L 随图号改变。
+VALUE = r'\d+(?:[.,．]\d+)*'
+# 不跨段落、单元格或脚注拼接相邻数值，允许数字和单位之间的不换行空格。
+SPACE = r'[^\S\r\n\x1f\x1e]*'
+INTERVAL = rf'{SPACE}[~～至–—－-]{SPACE}[+−-]?'
+MEASURED = re.compile(
+    rf'(?<!\d)(?:{VALUE}{SPACE}(?:[±∓]|\+/-|-/\+){SPACE}{VALUE}'
+    rf'|{VALUE}(?:{INTERVAL}{VALUE})?{SPACE}{captions.QUANTITY}'
+    rf'|(?:{VALUE}{INTERVAL})?\d+(?:[.,．]\d+)+)')
+
+
+def check_measures(expected, displayed, fail):
+    for left, right in zip_longest(MEASURED.finditer(expected), MEASURED.finditer(displayed)):
+        a, b = (''.join(m[0].split()) if m else '无' for m in (left, right))
+        if a != b:
+            fail.append('图表编号改变了正文数字或单位：原稿 %s，成品 %s' % (a, b))
+            return
+
+
+def expanded_markers(prepared):
+    """脚注定义可能被引用多次或未被引用。按 Pandoc 实际展开的次数核对域和占位。"""
+    if '[^' not in prepared or '⟦' not in prepared:
+        return prepared
+    blocks = parse_markdown(prepared, quiet=True)['blocks']
+    return '\n'.join(_nodes(blocks, 'Str'))
 
 
 def numeric_values(text):
@@ -207,8 +236,13 @@ def main():
     placeholder = re.compile(r'［待插入图片：([^］]*)］')
     missing_images = placeholder.findall(visible_text)
     actual_text = placeholder.sub(OBJECT, visible_text)
+    if source['caption_numbers']:
+        check_measures(source['text'], actual_text, fail)
+        # 对其余数字，只允许真实的图表域用题注原号参加比对。
+        actual_text = placeholder.sub(OBJECT, docx_text(
+            parts, equation_tags=source['equation_tags'], caption_numbers=source['caption_numbers']))
     check_numbers(source['text'], actual_text, fail)
-    missing_angles = Counter(source['angles']) - Counter(re.findall(r'<[^<>]+>', actual_text))
+    missing_angles = Counter(source['angles']) - Counter(re.findall(r'<[^<>\n]+>', actual_text))
     if missing_angles:
         fail.append('正文尖括号内容缺失或改变: %s' % list(missing_angles)[:5])
     # 跨行间公式的链接可能拆成多段，只检查是否少于原稿。
@@ -298,11 +332,9 @@ def main():
             fail.append('公式中的字面量 & 丢失: 源 %d -> 产出 %d'
                         % (source['ampersands'], literal_amps))
     expected_missing = missing_images
+    prepared = None
     if a.prepared_md:
-        prepared = open(a.prepared_md, encoding='utf-8').read()
-        if a.number_captions:
-            import captions
-            fail.extend(captions.verify(prepared, parts, fail if a.strict else warn))
+        prepared = expanded_markers(open(a.prepared_md, encoding='utf-8').read())
         expected_missing = [post.missing_name(m) for m in post.MISSING_IMAGE.finditer(prepared)]
         if sorted(expected_missing) != sorted(missing_images):
             fail.append('缺图占位的文件名或数量不符: 预期 %d 处 -> 产出 %d 处'
@@ -310,6 +342,11 @@ def main():
         expected_refs = re.findall(r'⟦EQREFN?:(eq_\d+)\\?\|([^⟧]+)⟧', prepared)
         if sorted(expected_refs) != sorted(actual_refs):
             fail.append('REF 引用目标、数量或缓存值与预处理结果不符')
+    if a.number_captions:
+        # 单独调用 verify.py 时也要核对 REF 域。此处只生成结构预期，不参与正文取值。
+        if prepared is None:
+            prepared = expanded_markers(captions.prepare(raw, {}))
+        fail.extend(captions.verify(prepared, parts, fail if a.strict else warn))
     expected_images = source['images'] + max(0, source['wiki_images'] - len(expected_missing))
     drawings = sum(len(ET.fromstring(value).findall(
         './/{http://schemas.openxmlformats.org/wordprocessingml/2006/main}drawing'))

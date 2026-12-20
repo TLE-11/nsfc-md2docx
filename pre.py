@@ -156,13 +156,13 @@ def separate_figures(text):
                      else line for code, line in iter_noncode_lines(text))
 
 
-def map_math(text, fn_block, fn_inline):
+def map_math(text, fn_block, fn_inline, fn_prose=None):
     """规整各类公式，跳过代码和注释。"""
     def on_plain(seg, offset):
         out, pos, citation = [], 0, False
         for m in MATH.finditer(seg):
             gap = seg[pos:m.start()]
-            out.append(gap)
+            out.append(fn_prose(gap) if fn_prose else gap)
             pos = m.end()
             # 只延续上一条文献的语义，避免把 \[x\] \[2\] 的第二条公式变成引用。
             follows_citation = citation and re.fullmatch(r'[ \t]*[、，,；;~～–—-]?[ \t]*', gap)
@@ -192,7 +192,7 @@ def map_math(text, fn_block, fn_inline):
                         lines[i] = re.sub(r'^[ \t]*>[ \t]?', '', lines[i], count=1)
                 body = '\n'.join(lines)
             out.append(fn_block(body))
-        out.append(seg[pos:])
+        out.append(fn_prose(seg[pos:]) if fn_prose else seg[pos:])
         return ''.join(out)
 
     out, offset = [], 0
@@ -520,6 +520,8 @@ def _optional_bold(pattern):
 
 # 允许段内软换行，但不能跨空行把下一段的「（1）」接到上一段。
 REF_SPACE = r'[^\S\n]*(?:\n[^\S\n]*)?'
+# 「**图** 7」「**公式**（7）」的结束标记。优先让编号自己匹配成对的加粗标记。
+REF_AFTER_NAME = r'(?:\*\*|__)??' + REF_SPACE
 # 旧公式号可能按章分段（2-7、2.7）或带子式后缀（7a、2.7b）。按完整标签查表。
 REF_ID = r'\d+(?:[.-]\d+)*[A-Za-z]?'
 REF_NUMBER = r'[（(]' + REF_SPACE + _optional_bold(REF_ID) + REF_SPACE + r'[)）]'
@@ -535,7 +537,7 @@ REF_RE = re.compile(
     REF_LITERAL
     + r'|(?<!\\)\\(?P<command>eqref|ref)[ \t]*\{(?P<key>[^{}\n]+)\}'
     # 保留「式」「公式」「等式」等引用，排除「方式」「模式」「形式」等普通用词。
-    + r'|(?<![方模形样格范款仪])式' + REF_SPACE + REF_ITEM
+    + r'|(?<![方模形样格范款仪])式' + REF_AFTER_NAME + REF_ITEM
     # 第一项也可能连同「式」一起加粗，如 **式（7）**、**（8）**。
     + r'(?:(?:\*\*|__)?' + REF_SPACE + r'[—–－\-至~～、，,和及与或]' + REF_SPACE + REF_ITEM + r')*',
     re.M)
@@ -632,6 +634,9 @@ def assign_numbers(text, stats, equations, number='all', style='plain'):
                     return part.group(0)
                 num, bmk = tag2num[old]
                 stats['ref_remapped'] += 1
+                # 仅数字加粗时，括号须留在加粗范围外。
+                if re.search(r'[（(]' + REF_SPACE + r'(?:\*\*|__)', part[0]):
+                    return '（**⟦EQREFN:%s\\|%s⟧**）' % (bmk, num)
                 ref = '⟦EQREF:%s\\|%s⟧' % (bmk, num)
                 return '**' + ref + '**' if '**' in part[0] or '__' in part[0] else ref
             stats['ref_unresolved'].append('式' + part.group(0))
